@@ -30,3 +30,4 @@ zzzg-linux-clang-ptrauth-null-arg.patch
 openvmm-pl011-uart.patch
 openvmm-zero-dram-base.patch
 openvmm-whp-no-physical-timer.patch
+openvmm-kernel-stack-64k.patch

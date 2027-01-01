@@ -1,0 +1,33 @@
+Give 4 KiB-page kernels a 64 KiB compile-time kernel stack.
+
+KERNEL_STACK_SIZE is what locore.s (CHECK_KERNEL_STACK) and sleh.c
+(sleh_invalid_stack) subtract from the top of a thread's kernel stack to find
+its bottom, so it has to equal the size the kernel runs with. The OpenVMM
+guest boots with kernel_stack_pages=16 because nested polled-I/O completions
+during the APFS mount overflow the 16 KiB default, and with the constant left
+at 16 KiB every exception taken more than 16 KiB deep is reported as a
+corrupt stack. Set the default multiplier to 4 for 4 KiB-page builds; 16 KiB
+page builds keep 16 KiB, and an external -DKERNEL_STACK_MULTIPLIER still wins.
+64 KiB remains an encodable immediate for the assembly check.
+
+diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -389,7 +389,17 @@ extern uint64_t                 gDramBase, gDramSize;
+  * helps avoid kernel stack overflows when compiling with "-O0".
+  */
+ #ifndef KERNEL_STACK_MULTIPLIER
++#if !defined(__ARM_16K_PG__)
++/*
++ * 4 KiB-page kernels get 64 KiB stacks. locore.s (CHECK_KERNEL_STACK) and
++ * sleh.c (sleh_invalid_stack) derive the bottom of a kernel stack from this
++ * constant, so it has to match the size the kernel runs with: the APFS mount
++ * path nests polled I/O completions and overflows the 16 KiB default.
++ */
++#define KERNEL_STACK_MULTIPLIER (4)
++#else
+ #define KERNEL_STACK_MULTIPLIER (1)
++#endif /* !__ARM_16K_PG__ */
+ #endif /* KERNEL_STACK_MULTIPLIER */
+ # define KERNEL_STACK_SIZE      (4*4096*KERNEL_STACK_MULTIPLIER)
+ #endif /* XNU_KERNEL_PRIVATE */
