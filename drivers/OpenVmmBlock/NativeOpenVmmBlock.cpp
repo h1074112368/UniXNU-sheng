@@ -122,6 +122,11 @@ public:
       mapping.reset ();
       return false;
     }
+    return negotiate ();
+  }
+  // From reset to DRIVER_OK with a fresh queue. The lock and the buffers are made once.
+  bool negotiate ()
+  {
     if (!reset ()) return false;
     write32 (0x70, 1);                 // ACKNOWLEDGE
     write32 (0x70, 3);                 // DRIVER
@@ -139,10 +144,10 @@ public:
     if (!(read32 (0x70) & 8)) { reset (); return false; }
     write32 (0x30, 0);
     if (read32 (0x44) || read32 (0x34) < kQueueSize) { reset (); return false; }
-    gate = IOLockAlloc ();
-    queueMemory = IOBufferMemoryDescriptor::inTaskWithOptions (kernel_task,
+    if (!gate) gate = IOLockAlloc ();
+    if (!queueMemory) queueMemory = IOBufferMemoryDescriptor::inTaskWithOptions (kernel_task,
       static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous), 4096, 4096);
-    transferMemory = IOBufferMemoryDescriptor::inTaskWithOptions (kernel_task,
+    if (!transferMemory) transferMemory = IOBufferMemoryDescriptor::inTaskWithOptions (kernel_task,
       static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous), kTransferBytes, 4096);
     if (!gate || !queueMemory || !transferMemory) { reset (); return false; }
     IOByteCount queueLength = 0, transferLength = 0;
@@ -175,6 +180,13 @@ public:
            physical, capacity, capacity / 2048, readOnly ? 1u : 0u);
     return online;
   }
+  // After a request that did not complete or came back malformed the queue cannot be trusted. Start the
+  // device over rather than leave it offline: one failure then costs one request, not the boot.
+  void revive ()
+  {
+    const bool back = negotiate ();
+    IOLog ("NativeOpenVmm: virtio-mmio block phys=%llx restarted: %u\n", physical, back ? 1u : 0u);
+  }
   IOReturn request (bool write, uint64_t sector, uint32_t bytes, void *buffer)
   {
     if (!ready () || !buffer || !bytes || (bytes & 511) || bytes > kTransferBytes ||
@@ -201,11 +213,17 @@ public:
     dmaBarrier ();
     write32 (0x50, 0);
     auto *used = reinterpret_cast<volatile uint16_t *> (queue + 256);
+    // The device answers most requests in well under a millisecond. Look without sleeping first: a
+    // sleep arms a timer, and a disk that arms one for every request puts tens of thousands of short
+    // timer interrupts a second on a core, which the virtual timer of the OpenVMM host does not survive.
+    uint64_t spinUntil = 0;
+    clock_interval_to_deadline (500, kMicrosecondScale, &spinUntil);
+    while (used[1] == usedIndex && mach_absolute_time () < spinUntil) dmaBarrier ();
     uint64_t deadline;
     clock_interval_to_deadline (10000, kMillisecondScale, &deadline);
     while (used[1] == usedIndex) {
       if (mach_absolute_time () >= deadline) {
-        reset ();
+        revive ();
         ++gRootDiagnostic.failures;
         IOLockUnlock (gate);
         return kIOReturnTimeout;
@@ -221,7 +239,7 @@ public:
     const uint32_t interrupts = read32 (0x60) & 3;
     if (interrupts) write32 (0x64, interrupts);
     if (!valid) {
-      reset ();
+      revive ();
       ++gRootDiagnostic.failures;
       IOLockUnlock (gate);
       return kIOReturnIOError;
@@ -1256,7 +1274,9 @@ int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
 
 int native_ufs_store_readv (const void *runsPointer, uint32_t count)
 {
-  struct Run { uint64_t rel; uint32_t blocks; void *dst; uint32_t pad; };
+  // NativeUfsStoreRun as NativeRamBlock.cpp declares it: two 4-byte fields and 4 bytes of padding before the pointer.
+  struct Run { uint64_t rel; uint32_t blocks; void *dst; };
+  static_assert (sizeof (Run) == 24 && __builtin_offsetof (Run, dst) == 16, "NativeUfsStoreRun layout");
   if (!gStoreRegionBlocks || !runsPointer || !count || count > 16) return 0;
   const Run *runs = static_cast<const Run *> (runsPointer);
   for (uint32_t i = 0; i < count; ++i)
