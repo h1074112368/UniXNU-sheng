@@ -103,25 +103,13 @@ public:
 
     IOWorkLoop *getWorkLoop() const override { return inputLoop; }
     OSString *newTransportString() const override { return OSString::withCString("Virtual"); }
-    // An Apple identity for the keyboard alone: macOS's Keyboard Setup Assistant treats a keyboard
-    // that does not carry an Apple vendor ID as an unknown device and asks the person to identify
-    // its layout, and an Apple vendor ID with an Apple keyboard's product ID is a keyboard the
-    // system already knows. The tablet keeps its own numbers: given an Apple mouse's, macOS's
-    // event driver stopped taking its pointer reports (measured: the cursor stopped moving).
-    OSString *newManufacturerString() const override {
-        return OSString::withCString(kind == kKindTablet ? "OpenVMM" : "Apple Inc.");
-    }
+    // No Apple vendor or product ID: an Apple keyboard's made macOS's AppleHIDKeyboardEventDriver
+    // claim the keyboard, and with it the guest's pointer stopped taking reports (measured), while
+    // an Apple mouse's did the same to the tablet. The Keyboard Setup Assistant is answered on the
+    // guest's side instead (the keyboard type it records in com.apple.keyboardtype.plist).
     OSString *newProductString() const override {
-        return OSString::withCString(kind == kKindTablet ? "OpenVMM Virtual Tablet" : "Apple Keyboard");
-    }
-    OSNumber *newVendorIDNumber() const override {
-        return kind == kKindTablet ? nullptr : OSNumber::withNumber(0x05acU, 32);
-    }
-    OSNumber *newProductIDNumber() const override {
-        return kind == kKindTablet ? nullptr : OSNumber::withNumber(0x0250U, 32);
-    }
-    OSNumber *newVersionNumber() const override {
-        return kind == kKindTablet ? nullptr : OSNumber::withNumber(0x0100U, 32);
+        return OSString::withCString(kind == kKindTablet ? "OpenVMM Virtual Tablet"
+                                                         : "OpenVMM Virtual Keyboard");
     }
 
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
