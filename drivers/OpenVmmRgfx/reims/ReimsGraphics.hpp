@@ -51,6 +51,7 @@ inline IOReturn rgfxWaitReturn(RgfxWaitEnd end)
 }
 
 class RgfxAccelerator;
+class RgfxTrackpadDevice;
 
 class ReimsGraphics : public IOService {
 	OSDeclareDefaultStructors(ReimsGraphics)
@@ -168,6 +169,13 @@ private:
 	bool setupDisplay();
 	IOReturn setupScanout();
 
+	// The guest's trackpad (RgfxTrackpadDevice), made once the host has a touchpad's fingers for it
+	// (RGFX_EVT_TOUCHES), and the SCROLL_DEVICES that tells the host it can take them.
+	void pointerTouches(const volatile UInt8 *payload, UInt32 size);
+	void nameScrollDevices(bool trackpad);
+	static void makeTrackpad(thread_call_param_t framebuffer, thread_call_param_t);
+	void stopPointerDevice();
+
 	void endAnswers();
 	void quiesce();
 	void teardown();
@@ -189,6 +197,10 @@ private:
 	IOInterruptEventSource *kick = nullptr;
 	RgfxKickGate kickGate = {};
 	IOCommandGate *lookGate = nullptr;
+
+	RgfxTrackpadDevice *trackpadDevice = nullptr;
+	thread_call_t trackpadCall = nullptr;
+	bool trackpadAsked = false;
 
 	IOSimpleLock *submitLock = nullptr;
 	UInt64 produced = 0;

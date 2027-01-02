@@ -538,12 +538,12 @@ OPENVMM_HID_DIR = OUT / 'openvmm-hid'
 OPENVMM_HID_DIR.mkdir(exist_ok=True)
 
 
-def openvmm_hid_compile(source_name, stem):
+def openvmm_hid_compile(source_name, stem, path=None):
     command, i = [], 0
     while i < len(hid_command):
         value = hid_command[i]
         if value == hid_source:
-            command.append(str(ROOT / 'kits/sheng' / source_name))
+            command.append(str(path or (ROOT / 'kits/sheng' / source_name)))
         elif value in ('-o', '-MF'):
             command += [value, str(OPENVMM_HID_DIR / (stem + ('.o' if value == '-o' else '.d')))]
             i += 1
@@ -556,13 +556,19 @@ def openvmm_hid_compile(source_name, stem):
 
 openvmm_hid_compile('OpenVmmHidDevice.cpp', 'OpenVmmHidDevice')
 openvmm_hid_compile('OpenVmmHidProbe.cpp', 'OpenVmmHidProbe')
+# The guest's trackpad: an IOHIDDevice on the guest's framebuffer (RgfxTrackpadDevice.cpp of the OpenVmmRgfx driver),
+# built with the same command and PAC-checked with the others, from the device checkout.
+TRACKPAD_SRC = DEVICE / 'drivers/OpenVmmRgfx/reims/RgfxTrackpadDevice.cpp'
+require(TRACKPAD_SRC.is_file(), f'the trackpad device source {TRACKPAD_SRC} is missing')
+openvmm_hid_compile('RgfxTrackpadDevice.cpp', 'RgfxTrackpadDevice', path=TRACKPAD_SRC)
 hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
 by_diversity = {}
 for i, (_, d) in enumerate(hid_slots):
     by_diversity.setdefault(d, []).append(i)
 hid_vtables = []
 slot_of = {}
-for hid_object in (SRC / 'NativeHidInput.o', KEYBOARD_DIR / 'KeyboardCover.o', OPENVMM_HID_DIR / 'OpenVmmHidDevice.o'):
+for hid_object in (SRC / 'NativeHidInput.o', KEYBOARD_DIR / 'KeyboardCover.o', OPENVMM_HID_DIR / 'OpenVmmHidDevice.o',
+                   OPENVMM_HID_DIR / 'RgfxTrackpadDevice.o'):
     hid_raw = hid_object.read_bytes()
     hid_found = object_symbols(hid_raw)
     vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
@@ -613,9 +619,12 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
 openvmm_hid_late = OPENVMM_HID_DIR / 'OpenVmmHidDevice.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_OpenVmmHidDevice.cpp',
      OPENVMM_HID_DIR / 'OpenVmmHidDevice.o', openvmm_hid_late])
+openvmm_trackpad_late = OPENVMM_HID_DIR / 'RgfxTrackpadDevice.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_RgfxTrackpadDevice.cpp',
+     OPENVMM_HID_DIR / 'RgfxTrackpadDevice.o', openvmm_trackpad_late])
 hid_probe = ROOT / 'kits/sheng/HidInputProbe.cpp'
 compile_cpp(hid_probe, OUT / 'HidInputProbe.o')
-input_objects = [hid_late, keyboard_late, openvmm_hid_late, OPENVMM_HID_DIR / 'OpenVmmHidProbe.o', OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o'] + \
+input_objects = [hid_late, keyboard_late, openvmm_hid_late, openvmm_trackpad_late, OPENVMM_HID_DIR / 'OpenVmmHidProbe.o', OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o'] + \
     [SRC / (stem + '.o') for stem in ('TouchProbe', 'ButtonProbe', 'GeniSpi', 'NvtProtocol', 'NvtTouchCore', 'NvtFirmware')]
 print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
 # macOS native ALS IOHIDEventService (ShengAlsHidService.cpp): compiled with the same pinned public IOHIDFamily

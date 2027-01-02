@@ -13,6 +13,7 @@
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void openvmm_hid_static_init(void) __asm__("__GLOBAL__sub_I_OpenVmmHidDevice.cpp");
+extern "C" void rgfx_trackpad_static_init(void) __asm__("__GLOBAL__sub_I_RgfxTrackpadDevice.cpp");
 extern "C" IOService *openvmm_hid_allocate_keyboard(void);
 extern "C" IOService *openvmm_hid_allocate_tablet(void);
 extern "C" void openvmm_hid_publish(IOService *keyboard, IOService *tablet);
@@ -40,6 +41,13 @@ void openvmmHidBootstrap(void *, wait_result_t) {
                                                      kOSKextExcludeNone, kOSKextExcludeNone,
                                                      nullptr)
                     : -1;
+    // The trackpad's driver (AppleMultitouchTrackpadHIDEventDriver, in AppleMultitouchDriver.kext): the
+    // guest's trackpad device is matched by it when the host has a touchpad for it.
+    const int multitouch =
+        family == 0 ? OSKext::loadKextWithIdentifier("com.apple.driver.AppleMultitouchDriver", true, false,
+                                                     kOSKextExcludeNone, kOSKextExcludeNone,
+                                                     nullptr)
+                    : -1;
     IOService *resource = nullptr;
     for (uint32_t attempt = 0; attempt < 100 && !resource; ++attempt) {
         OSDictionary *match = IOService::serviceMatching("IOHIDResource");
@@ -60,6 +68,7 @@ void openvmmHidBootstrap(void *, wait_result_t) {
         return;
     }
     openvmm_hid_static_init();
+    rgfx_trackpad_static_init();
     const int registered = OSMetaClass::postModLoad(handle);
     if (registered != 0) {
         IOLog("OpenVmmHid: postModLoad failed %d\n", registered);
@@ -69,8 +78,8 @@ void openvmmHidBootstrap(void *, wait_result_t) {
     IOService *keyboard = startDevice(openvmm_hid_allocate_keyboard(), resource);
     IOService *tablet = startDevice(openvmm_hid_allocate_tablet(), resource);
     openvmm_hid_publish(keyboard, tablet);
-    IOLog("OpenVmmHid: IOHIDFamily %d, IOHIDEventDriver %d, keyboard %p, tablet %p\n",
-          static_cast<int>(family), eventDriver, keyboard, tablet);
+    IOLog("OpenVmmHid: IOHIDFamily %d, IOHIDEventDriver %d, AppleMultitouchDriver %d, keyboard %p, tablet %p\n",
+          static_cast<int>(family), eventDriver, multitouch, keyboard, tablet);
     OSSafeReleaseNULL(resource);
 }
 

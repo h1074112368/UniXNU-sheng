@@ -6,6 +6,8 @@
  */
 #include "ReimsGraphics.hpp"
 
+#include "RgfxTrackpad.hpp"
+
 #include "RgfxAnswerLook.hpp"
 #include "RgfxControlRing.hpp"
 #include "RgfxLifecycleAnswers.hpp"
@@ -801,6 +803,9 @@ void ReimsGraphics::handleEvent(UInt32 type, UInt64 seqno, const volatile UInt8 
 		openvmm_hid_post_wheel(up, left, fineUp, fineLeft);
 		return;
 	}
+	case RGFX_EVT_TOUCHES:
+		pointerTouches(payload, size);
+		return;
 	case RGFX_EVT_DISPLAY_CHANGED:
 	case RGFX_EVT_RESUMED:
 		return;
@@ -926,6 +931,81 @@ IOReturn ReimsGraphics::setupScanout()
 	      scanout.width, scanout.height, scanout.stride, RGFX_ALLOCATIONS_OFFSET, scanoutStatus, vblankStatus, vblanks,
 	      eventsTaken);
 	return scanoutStatus == 0 ? kIOReturnSuccess : kIOReturnError;
+}
+
+// RgfxTrackpadDevice.cpp's bridge (the device is compiled with IOHIDFamily's headers, this file not).
+extern "C" RgfxTrackpadDevice *rgfxTrackpadMake(IOService *provider);
+extern "C" void rgfxTrackpadPut(RgfxTrackpadDevice *trackpad, const RgfxTouched *touched);
+extern "C" bool rgfxTrackpadTaken(const RgfxTrackpadDevice *trackpad);
+extern "C" void rgfxTrackpadEnd(RgfxTrackpadDevice *trackpad);
+
+// MARK: - The guest's trackpad
+
+// handleEvent's TOUCHES, on the device's work loop: the fingers on the guest's trackpad now. The first
+// has the trackpad made, which its own fingers are too early for (RgfxTrackpadDevice.hpp).
+void ReimsGraphics::pointerTouches(const volatile UInt8 *payload, UInt32 size)
+{
+	RgfxTouched touched = {};
+	if (!rgfxTouchesRead(payload, size, &touched)) {
+		IOLog("ReimsGraphics: a TOUCHES of %u bytes touches nothing\n", size);
+		return;
+	}
+	if (RgfxTrackpadDevice *trackpad = __atomic_load_n(&trackpadDevice, __ATOMIC_ACQUIRE)) {
+		rgfxTrackpadPut(trackpad, &touched);
+		return;
+	}
+	thread_call_t call = __atomic_load_n(&trackpadCall, __ATOMIC_ACQUIRE);
+	if (call && !trackpadAsked) {
+		trackpadAsked = true;
+		thread_call_enter(call);
+	}
+}
+
+// Names the guest's devices that scroll to the host: the trackpad alone where one can be made
+// (SCROLL_DEVICES). The wheel is the host's own WHEEL, so no wheel device is named here.
+void ReimsGraphics::nameScrollDevices(bool trackpad)
+{
+	RgfxScrollDevices devices = {};
+	devices.devices = trackpad ? RGFX_SCROLL_DEVICE_TOUCHES : 0;
+	if (post(RGFX_CMD_SCROLL_DEVICES, &devices, sizeof(devices)) != kIOReturnSuccess)
+		IOLog("ReimsGraphics: SCROLL_DEVICES was not sent\n");
+}
+
+// The thread call that makes the trackpad, and comes again once macOS's driver has had its time to take
+// it: where it has not, the host scrolls the guest's other devices from there, as it did before.
+void ReimsGraphics::makeTrackpad(thread_call_param_t framebuffer, thread_call_param_t)
+{
+	ReimsGraphics *me = static_cast<ReimsGraphics *>(framebuffer);
+	RgfxTrackpadDevice *trackpad = __atomic_load_n(&me->trackpadDevice, __ATOMIC_ACQUIRE);
+	if (!trackpad) {
+		trackpad = rgfxTrackpadMake(me);
+		__atomic_store_n(&me->trackpadDevice, trackpad, __ATOMIC_RELEASE);
+		if (trackpad) {
+			IOLog("ReimsGraphics: the guest's trackpad is up\n");
+			uint64_t deadline = 0;
+			clock_interval_to_deadline(30, kSecondScale, &deadline);
+			if (thread_call_t call = __atomic_load_n(&me->trackpadCall, __ATOMIC_ACQUIRE))
+				thread_call_enter_delayed(call, deadline);
+			return;
+		}
+	}
+	if (trackpad && rgfxTrackpadTaken(trackpad))
+		return;
+	IOLog("ReimsGraphics: %s: the guest's scroller takes the host's touchpad\n",
+	      trackpad ? "macOS's driver did not take the guest's trackpad" : "the guest's trackpad did not start");
+	me->nameScrollDevices(false);
+}
+
+// The device's stop: nothing is put on the trackpad again, and it goes.
+void ReimsGraphics::stopPointerDevice()
+{
+	if (thread_call_t call = __atomic_exchange_n(&trackpadCall, nullptr, __ATOMIC_ACQ_REL)) {
+		thread_call_cancel_wait(call);
+		thread_call_cancel_wait(call);
+		thread_call_free(call);
+	}
+	if (RgfxTrackpadDevice *trackpad = __atomic_exchange_n(&trackpadDevice, nullptr, __ATOMIC_ACQ_REL))
+		rgfxTrackpadEnd(trackpad);
 }
 
 // MARK: - IOService
@@ -1119,6 +1199,9 @@ bool ReimsGraphics::start(IOService *provider)
 	}
 	IOSleep(10);
 	setupScanout();
+	// The trackpad is made once the host has a touchpad's fingers for it (RgfxTrackpadDevice.hpp).
+	__atomic_store_n(&trackpadCall, thread_call_allocate(makeTrackpad, this), __ATOMIC_RELEASE);
+	nameScrollDevices(trackpadCall != nullptr);
 	__atomic_store_n(&started, true, __ATOMIC_RELEASE);
 	return true;
 
@@ -1184,6 +1267,7 @@ void ReimsGraphics::stop(IOService *provider)
 {
 	__atomic_store_n(&started, false, __ATOMIC_RELEASE);
 	quiesce();
+	stopPointerDevice();
 	super::stop(provider);
 }
 
