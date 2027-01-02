@@ -201,6 +201,8 @@ private:
 	RgfxTrackpadDevice *trackpadDevice = nullptr;
 	thread_call_t trackpadCall = nullptr;
 	bool trackpadAsked = false;
+	bool trackpadTold = false;
+	UInt32 trackpadTries = 0;
 
 	IOSimpleLock *submitLock = nullptr;
 	UInt64 produced = 0;

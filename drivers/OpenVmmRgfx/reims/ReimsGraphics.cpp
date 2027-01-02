@@ -969,10 +969,14 @@ void ReimsGraphics::nameScrollDevices(bool trackpad)
 	devices.devices = trackpad ? RGFX_SCROLL_DEVICE_TOUCHES : 0;
 	if (post(RGFX_CMD_SCROLL_DEVICES, &devices, sizeof(devices)) != kIOReturnSuccess)
 		IOLog("ReimsGraphics: SCROLL_DEVICES was not sent\n");
+	else
+		trackpadTold = trackpad;
 }
 
-// The thread call that makes the trackpad, and comes again once macOS's driver has had its time to take
-// it: where it has not, the host scrolls the guest's other devices from there, as it did before.
+// The thread call that makes the trackpad, and comes again every 15 s until macOS's driver takes it with
+// its feature-report handshake: this guest's boot reaches macOS's input stack long after the host's first
+// TOUCHES. Where the driver has not taken it after four minutes, the TOUCHES are dropped and the host
+// scrolls the guest's other devices from there, as it did before.
 void ReimsGraphics::makeTrackpad(thread_call_param_t framebuffer, thread_call_param_t)
 {
 	ReimsGraphics *me = static_cast<ReimsGraphics *>(framebuffer);
@@ -980,20 +984,30 @@ void ReimsGraphics::makeTrackpad(thread_call_param_t framebuffer, thread_call_pa
 	if (!trackpad) {
 		trackpad = rgfxTrackpadMake(me);
 		__atomic_store_n(&me->trackpadDevice, trackpad, __ATOMIC_RELEASE);
-		if (trackpad) {
+		if (trackpad)
 			IOLog("ReimsGraphics: the guest's trackpad is up\n");
-			uint64_t deadline = 0;
-			clock_interval_to_deadline(30, kSecondScale, &deadline);
-			if (thread_call_t call = __atomic_load_n(&me->trackpadCall, __ATOMIC_ACQUIRE))
-				thread_call_enter_delayed(call, deadline);
-			return;
-		}
 	}
-	if (trackpad && rgfxTrackpadTaken(trackpad))
+	if (trackpad && rgfxTrackpadTaken(trackpad)) {
+		if (!me->trackpadTold) {
+			IOLog("ReimsGraphics: the guest's trackpad is taken: TOUCHES go on\n");
+			me->trackpadTries = 0;
+			me->nameScrollDevices(true);
+		}
 		return;
-	IOLog("ReimsGraphics: %s: the guest's scroller takes the host's touchpad\n",
-	      trackpad ? "macOS's driver did not take the guest's trackpad" : "the guest's trackpad did not start");
-	me->nameScrollDevices(false);
+	}
+	if (me->trackpadTries >= 16) {
+		if (me->trackpadTold) {
+			IOLog("ReimsGraphics: %s: the guest's scroller takes the host's touchpad\n",
+			      trackpad ? "macOS's driver did not take the guest's trackpad" : "the guest's trackpad did not start");
+			me->nameScrollDevices(false);
+		}
+		return;
+	}
+	me->trackpadTries++;
+	uint64_t deadline = 0;
+	clock_interval_to_deadline(15, kSecondScale, &deadline);
+	if (thread_call_t call = __atomic_load_n(&me->trackpadCall, __ATOMIC_ACQUIRE))
+		thread_call_enter_delayed(call, deadline);
 }
 
 // The device's stop: nothing is put on the trackpad again, and it goes.
@@ -1006,6 +1020,9 @@ void ReimsGraphics::stopPointerDevice()
 	}
 	if (RgfxTrackpadDevice *trackpad = __atomic_exchange_n(&trackpadDevice, nullptr, __ATOMIC_ACQ_REL))
 		rgfxTrackpadEnd(trackpad);
+	trackpadAsked = false;
+	trackpadTold = false;
+	trackpadTries = 0;
 }
 
 // MARK: - IOService

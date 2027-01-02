@@ -128,6 +128,9 @@ IOReturn RgfxTrackpadDevice::getReport(IOMemoryDescriptor *report, IOHIDReportTy
 	for (size_t i = 0; i < size; i++)
 		bytes[i] = answer[i];
 	IOLockUnlock(lock);
+	static uint32_t getLogged = 0;
+	if (__atomic_fetch_add(&getLogged, 1u, __ATOMIC_RELAXED) < 8)
+		IOLog("RgfxTrackpadDevice: getReport id %u -> %zu bytes\n", static_cast<unsigned>(options & 0xff), size);
 	if (!size)
 		return kIOReturnUnsupported;
 	if (size > report->getLength())
@@ -145,8 +148,16 @@ IOReturn RgfxTrackpadDevice::setReport(IOMemoryDescriptor *report, IOHIDReportTy
 	IOLockLock(lock);
 	const bool takes = features.set(bytes, size);
 	IOLockUnlock(lock);
-	if (takes)
+	static uint32_t setLogged = 0;
+	if (__atomic_fetch_add(&setLogged, 1u, __ATOMIC_RELAXED) < 8)
+		IOLog("RgfxTrackpadDevice: setReport id %u size %zu takes %d\n", static_cast<unsigned>(bytes[0]), size,
+		      takes ? 1 : 0);
+	if (takes) {
+		static uint32_t toldLogged = 0;
+		if (__atomic_exchange_n(&toldLogged, 1u, __ATOMIC_ACQ_REL) == 0)
+			IOLog("RgfxTrackpadDevice: the driver takes the fingers\n");
 		__atomic_store_n(&taken, true, __ATOMIC_RELEASE);
+	}
 	return kIOReturnSuccess;
 }
 
