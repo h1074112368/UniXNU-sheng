@@ -1109,22 +1109,23 @@ if MACOS:
                  f'-DSHENG_ETHERNET_CONTROLLER_SIZE={eth_abi["instance_size"]}',
                  f'-DSHENG_ETHERNET_INTERFACE_SIZE={eth_abi["interface_instance_size"]}')
     eth_used, eth_objects, eth_vts = set(), [], []
-    # (source, [(class, base, slots)]): the vtables each translation unit's classes must reproduce.
-    for source, classes in (('ShengEthernet.cpp', (('ShengEthernet', 'IOEthernetController', eth_slots),
-                                                    ('ShengWifiInterface', 'IOEthernetInterface', interface_slots))),
-                            ('OpenVmmNet.cpp', (('OpenVmmNet', 'IOEthernetController', eth_slots),
-                                                ('OpenVmmNetInterface', 'IOEthernetInterface', interface_slots)))):
-        stem = source[:-4]
-        compile_cpp(KITS / source, ETH_OUT / (stem + '.o'), eth_flags)
-        raw = (ETH_OUT / (stem + '.o')).read_bytes()
-        found = object_symbols(raw)
-        used = {n for n, _, k in found if k == 1 and any(c in n for c in family)}
-        for cls, base, slots in classes:
-            eth_vts.append((cls, family_vtable(raw, found, used, cls, base, slots)))
-        for name in sorted(used - set(eth_bindings)):
-            require(False, f'{source}: {name}: bound to the collection')
-        eth_used |= used
-        eth_objects.append(stem)
+    # (source, [(class, base, slots)]): the vtables each translation unit's classes must reproduce. These names keep clear of
+    # the module's slots/source/late, which the sections below still read.
+    for eth_source, eth_classes in (('ShengEthernet.cpp', (('ShengEthernet', 'IOEthernetController', eth_slots),
+                                                           ('ShengWifiInterface', 'IOEthernetInterface', interface_slots))),
+                                    ('OpenVmmNet.cpp', (('OpenVmmNet', 'IOEthernetController', eth_slots),
+                                                        ('OpenVmmNetInterface', 'IOEthernetInterface', interface_slots)))):
+        eth_stem = eth_source[:-4]
+        compile_cpp(KITS / eth_source, ETH_OUT / (eth_stem + '.o'), eth_flags)
+        eth_raw = (ETH_OUT / (eth_stem + '.o')).read_bytes()
+        eth_found = object_symbols(eth_raw)
+        eth_imports = {n for n, _, k in eth_found if k == 1 and any(c in n for c in family)}
+        for eth_cls, eth_base, eth_class_slots in eth_classes:
+            eth_vts.append((eth_cls, family_vtable(eth_raw, eth_found, eth_imports, eth_cls, eth_base, eth_class_slots)))
+        for name in sorted(eth_imports - set(eth_bindings)):
+            require(False, f'{eth_source}: {name}: bound to the collection')
+        eth_used |= eth_imports
+        eth_objects.append(eth_stem)
     eth_text, eth_addresses = '.text\n.p2align 2\n', ''
     for name in sorted(eth_used):
         va = eth_bindings[name]
@@ -1137,11 +1138,11 @@ if MACOS:
     (ETH_OUT / 'eth-addresses.S').write_text(eth_addresses)
     for stem in ('eth-bindings', 'eth-addresses'):
         run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', ETH_OUT / (stem + '.S'), '-o', ETH_OUT / (stem + '.o')])
-    for stem in eth_objects:
-        late = ETH_OUT / (stem + '.late.o')
-        run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol=__GLOBAL__sub_I_{stem}.cpp',
-             ETH_OUT / (stem + '.o'), late])
-        input_objects += [late]
+    for eth_stem in eth_objects:
+        eth_late = ETH_OUT / (eth_stem + '.late.o')
+        run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol=__GLOBAL__sub_I_{eth_stem}.cpp',
+             ETH_OUT / (eth_stem + '.o'), eth_late])
+        input_objects += [eth_late]
     input_objects += [ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o']
     print(f'Ethernet: {len(eth_used)} original bindings; vtables matching the collection: ' + ', '.join(f'{vt} ({cls})' for cls, vt in eth_vts))
 # macOS: the software AES-CBC provider (UniXNU drivers/SoftwareAES, NativeAES.cpp), an IOAESAccelerator of the original
