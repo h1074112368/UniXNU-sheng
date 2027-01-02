@@ -1249,7 +1249,21 @@ void native_openvmm_pcie_start(IOService *platform)
     if (PE_parse_boot_argn("openvmm-gop", &redirect, sizeof(redirect)) && redirect == 1 && openvmmReimsEnabled()) {
         const IOPhysicalAddress room = scanoutRoom(pcie);
         PE_Video video = {};
-        if (room != 0 && !PE_current_console(&video) && video.v_baseAddr != 0 && video.v_width != 0 &&
+        const bool haveVideo = room != 0 && !PE_current_console(&video) && video.v_baseAddr != 0;
+        if (haveVideo) {
+            // openvmm-gop-width and openvmm-gop-height: the mode the scanout room takes in place of the firmware's
+            // 1024 x 768 GOP mode, so that the guest's desktop is drawn a guest pixel to a physical pixel. The
+            // frame lands in the room (128 MiB), not in the firmware's framebuffer.
+            unsigned gopWidth = 0, gopHeight = 0;
+            PE_parse_boot_argn("openvmm-gop-width", &gopWidth, sizeof(gopWidth));
+            PE_parse_boot_argn("openvmm-gop-height", &gopHeight, sizeof(gopHeight));
+            if (gopWidth >= 640 && gopHeight >= 480 && gopWidth <= 16384 && gopHeight <= 16384) {
+                video.v_width = gopWidth;
+                video.v_height = gopHeight;
+                video.v_rowBytes = static_cast<uint64_t>(gopWidth) * 4;
+            }
+        }
+        if (haveVideo && video.v_width != 0 &&
             video.v_height != 0 && video.v_depth == 32 && video.v_rotate == 0 && video.v_rowBytes >= video.v_width * 4 &&
             (video.v_rowBytes & 3) == 0 && video.v_rowBytes <= kRgfxScanoutSpan / video.v_height) {
             if (&PE_set_console_video != nullptr) {
