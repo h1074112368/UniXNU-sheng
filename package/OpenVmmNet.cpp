@@ -390,7 +390,9 @@ unsigned OpenVmmNetDevice::receive(IOEthernetInterface *interface)
 void OpenVmmNetDevice::deliver(IOEthernetInterface *interface, const uint8_t *frame, unsigned length)
 {
     mbuf_t packet = nullptr;
-    if (mbuf_allocpacket(MBUF_DONTWAIT, length, nullptr, &packet) != 0 || !packet) { rxDropped++; return; }
+    // A cluster-sized packet: a smaller mbuf_allocpacket can come back as a zero-length pkthdr mbuf chained to a data
+    // mbuf (MHLEN is under 134 bytes here), and inputPacket strips the frame header from the first mbuf only.
+    if (mbuf_allocpacket(MBUF_DONTWAIT, kRxBufferSize, nullptr, &packet) != 0 || !packet) { rxDropped++; return; }
     if (mbuf_copyback(packet, 0, length, frame, MBUF_DONTWAIT) != 0) { mbuf_freem(packet); rxDropped++; return; }
     interface->inputPacket(packet, length, 0);
     if (rxFrames++ == 0) IOLog("OpenVmmNet: first frame received (%u bytes)\n", length);
