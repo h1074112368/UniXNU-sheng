@@ -80,6 +80,8 @@ extern "C" void openvmm_hid_post_pointer(int32_t x, int32_t y, uint32_t mode_wid
                                          uint32_t buttons);
 extern "C" void openvmm_hid_post_wheel(int32_t notches_up, int32_t notches_left, int32_t fine_up,
                                        int32_t fine_left);
+extern "C" void openvmm_hid_post_touch(const int32_t *xs, const int32_t *ys, const uint32_t *ids,
+                                       uint32_t count, uint32_t mode_width, uint32_t mode_height);
 // Bit per input event kind whose first arrival is logged, so a serial log shows the wire path lives.
 volatile uint32_t rgfxInputLogged = 0;
 
@@ -105,7 +107,8 @@ constexpr uint32_t kCarriedExt = RGFX_FEATURE_EXT_SURFACE_HOLD | RGFX_FEATURE_EX
                                  RGFX_FEATURE_EXT_TEXTURE_CREATOR | RGFX_FEATURE_EXT_RESUMED |
                                  RGFX_FEATURE_EXT_MANAGED_PLACE | RGFX_FEATURE_EXT_MANAGED_OWN_COPY |
                                  RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES | RGFX_FEATURE_EXT_INPUT_KEY |
-                                 RGFX_FEATURE_EXT_INPUT_POINTER | RGFX_FEATURE_EXT_INPUT_WHEEL;
+                                 RGFX_FEATURE_EXT_INPUT_POINTER | RGFX_FEATURE_EXT_INPUT_WHEEL |
+                                 RGFX_FEATURE_EXT_INPUT_TOUCHSCREEN;
 
 } // namespace
 
@@ -801,6 +804,32 @@ void ReimsGraphics::handleEvent(UInt32 type, UInt64 seqno, const volatile UInt8 
 		if ((__atomic_fetch_or(&rgfxInputLogged, 4u, __ATOMIC_RELAXED) & 4u) == 0)
 			IOLog("ReimsGraphics: input WHEEL up %d left %d fine %d,%d\n", up, left, fineUp, fineLeft);
 		openvmm_hid_post_wheel(up, left, fineUp, fineLeft);
+		return;
+	}
+	case RGFX_EVT_TOUCHSCREEN: {
+		// payload: u32 count, u32 mode_width, u32 mode_height, then per finger {u32 id, u32 reserved,
+		// i32 x, i32 y}, up to RGFX_TOUCHSCREEN_MAX.
+		if (size < 12)
+			return;
+		uint32_t count = field32(payload, 0);
+		uint32_t width = field32(payload, 4);
+		uint32_t height = field32(payload, 8);
+		if (count > RGFX_TOUCHSCREEN_MAX)
+			count = RGFX_TOUCHSCREEN_MAX;
+		if (12u + count * 16u > size)
+			return;
+		int32_t xs[RGFX_TOUCHSCREEN_MAX];
+		int32_t ys[RGFX_TOUCHSCREEN_MAX];
+		uint32_t ids[RGFX_TOUCHSCREEN_MAX];
+		for (uint32_t i = 0; i < count; i++) {
+			const volatile UInt8 *finger = payload + 12 + i * 16;
+			ids[i] = field32(finger, 0);
+			xs[i] = static_cast<int32_t>(field32(finger, 8));
+			ys[i] = static_cast<int32_t>(field32(finger, 12));
+		}
+		if ((__atomic_fetch_or(&rgfxInputLogged, 8u, __ATOMIC_RELAXED) & 8u) == 0)
+			IOLog("ReimsGraphics: input TOUCHSCREEN %u fingers of %ux%u\n", count, width, height);
+		openvmm_hid_post_touch(xs, ys, ids, count, width, height);
 		return;
 	}
 	case RGFX_EVT_TOUCHES:

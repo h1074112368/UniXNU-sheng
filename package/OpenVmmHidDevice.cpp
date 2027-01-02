@@ -7,6 +7,8 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <string.h>
@@ -41,7 +43,24 @@ const uint8_t kTabletDescriptor[] = {
     0xc0, 0xc0
 };
 
-enum : uint32_t { kKindKeyboard = 0, kKindTablet = 1 };
+// A ten-finger Touch Screen collection, as NativeHidInput's digitizer: Tip Switch, Touch Valid (1, or
+// IOHIDEventDriver takes the finger for a palm), Contact Identifier, X and Y 0..32767 per finger,
+// then Contact Count. Report 3 is one byte of id, sixty of fingers and one of count.
+#define FINGER_DESC \
+    0x09, 0x22, 0xa1, 0x02, 0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, \
+        0x09, 0x47, 0x81, 0x02, 0x75, 0x06, 0x95, 0x01, 0x81, 0x03, 0x09, 0x51, 0x75, 0x08, 0x95, \
+        0x01, 0x15, 0x00, 0x26, 0xff, 0x00, 0x81, 0x02, 0x05, 0x01, 0x09, 0x30, 0x15, 0x00, 0x26, \
+        0xff, 0x7f, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02, 0x05, 0x0d, 0xc0
+
+const uint8_t kTouchDescriptor[] = {
+    0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01, 0x85, 0x03,
+    FINGER_DESC, FINGER_DESC, FINGER_DESC, FINGER_DESC, FINGER_DESC,
+    FINGER_DESC, FINGER_DESC, FINGER_DESC, FINGER_DESC, FINGER_DESC,
+    0x09, 0x54, 0x75, 0x08, 0x95, 0x01, 0x15, 0x00, 0x26, 0xff, 0x00, 0x81, 0x02, 0xc0
+};
+const uint32_t kTouchFingers = 10;
+
+enum : uint32_t { kKindKeyboard = 0, kKindTablet = 1, kKindTouch = 2 };
 enum : int32_t { kAxisMax = 32767, kFinePerNotch = 2560 };
 
 } // namespace
@@ -58,6 +77,9 @@ class OpenVmmHidDevice : public IOHIDDevice {
     uint8_t buttons = 0;
     int32_t fineUp = 0;
     int32_t fineLeft = 0;
+    int32_t touchPrevIds[kTouchFingers] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    uint16_t touchPrevX[kTouchFingers] = {};
+    uint16_t touchPrevY[kTouchFingers] = {};
     volatile uint32_t reportsSent = 0;
     volatile uint32_t firstFailure = 0;
 
@@ -70,7 +92,9 @@ class OpenVmmHidDevice : public IOHIDDevice {
         if (result == kIOReturnSuccess) {
             if (__atomic_add_fetch(&reportsSent, 1, __ATOMIC_RELAXED) == 1)
                 IOLog("OpenVmmHid: first %s report delivered\n",
-                      kind == kKindTablet ? "pointer" : "keyboard");
+                      kind == kKindTablet ? "pointer"
+                      : kind == kKindTouch ? "touch"
+                                           : "keyboard");
         } else if (__atomic_exchange_n(&firstFailure, 1, __ATOMIC_ACQ_REL) == 0) {
             IOLog("OpenVmmHid: handleReport failed 0x%x\n", static_cast<unsigned>(result));
         }
@@ -108,13 +132,17 @@ public:
     // an Apple mouse's did the same to the tablet. The Keyboard Setup Assistant is answered on the
     // guest's side instead (the keyboard type it records in com.apple.keyboardtype.plist).
     OSString *newProductString() const override {
-        return OSString::withCString(kind == kKindTablet ? "OpenVMM Virtual Tablet"
-                                                         : "OpenVMM Virtual Keyboard");
+        return OSString::withCString(kind == kKindTablet  ? "OpenVMM Virtual Tablet"
+                                     : kind == kKindTouch ? "OpenVMM Virtual Touchscreen"
+                                                          : "OpenVMM Virtual Keyboard");
     }
 
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if (!out) return kIOReturnBadArgument;
-        if (kind == kKindTablet)
+        if (kind == kKindTouch)
+            *out = IOBufferMemoryDescriptor::withBytes(kTouchDescriptor, sizeof(kTouchDescriptor),
+                                                       kIODirectionNone);
+        else if (kind == kKindTablet)
             *out = IOBufferMemoryDescriptor::withBytes(kTabletDescriptor, sizeof(kTabletDescriptor),
                                                        kIODirectionNone);
         else
@@ -134,10 +162,54 @@ public:
         return kIOReturnSuccess;
     }
 
+    // The built-in display's container UUID, made as NativeLegacyDisplay::containerID makes it:
+    // FNV-1a of /chosen/unique-chip-id, then of the label, twice; name-based version bits, RFC 4122
+    // variant. macOS's WindowServer ties a digitizer to the display whose container ID equals the
+    // digitizer's kUSBContainerID and looks the display up by its displayUUID, the framebuffer's
+    // IOMFBUUID.
+    void publishContainerID() {
+        uint64_t seed = 0;
+        if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+            OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
+            if (id && id->getLength() >= sizeof(seed)) memcpy(&seed, id->getBytesNoCopy(), sizeof(seed));
+            chosen->release();
+        }
+        static const char label[] = "builtin-display-container";
+        uint8_t u[16];
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (unsigned i = 0; i < 8; ++i) h = (h ^ ((seed >> (8 * i)) & 0xff)) * 0x100000001b3ull;
+        for (unsigned half = 0; half < 2; ++half) {
+            for (const char *c = label; *c; ++c) h = (h ^ (uint8_t)*c) * 0x100000001b3ull;
+            h = (h ^ half) * 0x100000001b3ull;
+            for (unsigned i = 0; i < 8; ++i) u[half * 8 + i] = (uint8_t)(h >> (8 * i));
+        }
+        u[6] = (uint8_t)((u[6] & 0x0f) | 0x50);
+        u[8] = (uint8_t)((u[8] & 0x3f) | 0x80);
+        char text[37];
+        snprintf(text, sizeof(text), "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                 u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13],
+                 u[14], u[15]);
+        setProperty("kUSBContainerID", text);
+        setProperty("displayUUID", text);
+    }
+
     bool start(IOService *provider) override {
         inputLoop = IOWorkLoop::workLoop();
         if (!inputLoop) return false;
         if (!setProperty("HIDDefaultBehavior", true)) return false;
+        if (kind == kKindTouch) {
+            // Its own digitizer collection: Built-In, DisplayIntegrated and
+            // DigitizerCollectionDispatch make IOHIDEventDriver send each report's fingers as one
+            // digitizer collection with a child per finger (else each finger is taken for the whole
+            // touch set: no two fingers down together); the Digitizer page's Touch Screen usage is
+            // its personality, with the built-in display's container ID tying it to that display.
+            if (!setProperty("Built-In", true) || !setProperty("DisplayIntegrated", true) ||
+                !setProperty("DigitizerCollectionDispatch", true) ||
+                !setProperty("PrimaryUsagePage", (unsigned long long)0x0d, 32) ||
+                !setProperty("PrimaryUsage", (unsigned long long)0x04, 32))
+                return false;
+            publishContainerID();
+        }
         if (!IOHIDDevice::start(provider)) return false;
         return true;
     }
@@ -220,12 +292,82 @@ public:
         if (pan < -127) pan = -127;
         sendTablet(static_cast<int8_t>(wheel), static_cast<int8_t>(pan));
     }
+
+    // Every finger on the guest's touchscreen now: the whole set, at pixels of the guest's mode. A
+    // finger that was down and is gone lifts at its last place; the rest go down where they are.
+    void postTouch(const int32_t *xs, const int32_t *ys, const uint32_t *ids, uint32_t count,
+                   uint32_t width, uint32_t height) {
+        if (kind != kKindTouch || width == 0 || height == 0) return;
+        if (count > kTouchFingers) count = kTouchFingers;
+        uint8_t report[1 + kTouchFingers * 6 + 1] = {3};
+        uint32_t slot = 0;
+        int32_t nowIds[kTouchFingers];
+        uint16_t nowX[kTouchFingers];
+        uint16_t nowY[kTouchFingers];
+        uint32_t down = 0;
+        for (uint32_t j = 0; j < kTouchFingers; ++j) {
+            const int32_t id = touchPrevIds[j];
+            if (id < 0) continue;
+            bool kept = false;
+            for (uint32_t i = 0; i < count && !kept; ++i) kept = static_cast<int32_t>(ids[i]) == id;
+            if (kept || slot >= kTouchFingers) continue;
+            uint8_t *f = report + 1 + slot * 6;
+            f[0] = 2;  // tip up, valid
+            f[1] = static_cast<uint8_t>(id & 0xff);
+            f[2] = static_cast<uint8_t>(touchPrevX[j] & 0xff);
+            f[3] = static_cast<uint8_t>(touchPrevX[j] >> 8);
+            f[4] = static_cast<uint8_t>(touchPrevY[j] & 0xff);
+            f[5] = static_cast<uint8_t>(touchPrevY[j] >> 8);
+            ++slot;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const int32_t id = static_cast<int32_t>(ids[i]);
+            int32_t x = xs[i];
+            int32_t y = ys[i];
+            if (x < 0) x = 0;
+            if (static_cast<uint32_t>(x) >= width) x = static_cast<int32_t>(width - 1);
+            if (y < 0) y = 0;
+            if (static_cast<uint32_t>(y) >= height) y = static_cast<int32_t>(height - 1);
+            const uint16_t nx = width > 1 ? static_cast<uint16_t>(static_cast<uint32_t>(x) * kAxisMax /
+                                                                  (width - 1))
+                                          : 0;
+            const uint16_t ny = height > 1 ? static_cast<uint16_t>(static_cast<uint32_t>(y) * kAxisMax /
+                                                                   (height - 1))
+                                           : 0;
+            bool duplicate = false;
+            for (uint32_t k = 0; k < down && !duplicate; ++k) duplicate = nowIds[k] == id;
+            if (duplicate || slot >= kTouchFingers) continue;
+            uint8_t *f = report + 1 + slot * 6;
+            f[0] = 3;  // tip down, valid
+            f[1] = static_cast<uint8_t>(id & 0xff);
+            f[2] = static_cast<uint8_t>(nx & 0xff);
+            f[3] = static_cast<uint8_t>(nx >> 8);
+            f[4] = static_cast<uint8_t>(ny & 0xff);
+            f[5] = static_cast<uint8_t>(ny >> 8);
+            ++slot;
+            nowIds[down] = id;
+            nowX[down] = nx;
+            nowY[down] = ny;
+            ++down;
+        }
+        if (slot == 0) return;
+        report[1 + kTouchFingers * 6] = static_cast<uint8_t>(slot);
+        for (uint32_t j = 0; j < kTouchFingers; ++j) {
+            touchPrevIds[j] = j < down ? nowIds[j] : -1;
+            if (j < down) {
+                touchPrevX[j] = nowX[j];
+                touchPrevY[j] = nowY[j];
+            }
+        }
+        submit(report, sizeof(report));
+    }
 };
 
 OSDefineMetaClassAndStructors(OpenVmmHidDevice, IOHIDDevice)
 
 static OpenVmmHidDevice *gKeyboard = nullptr;
 static OpenVmmHidDevice *gTablet = nullptr;
+static OpenVmmHidDevice *gTouch = nullptr;
 
 extern "C" IOService *openvmm_hid_allocate_keyboard(void) {
     OpenVmmHidDevice *device = new OpenVmmHidDevice;
@@ -239,11 +381,19 @@ extern "C" IOService *openvmm_hid_allocate_tablet(void) {
     return device;
 }
 
-extern "C" void openvmm_hid_publish(IOService *keyboard, IOService *tablet) {
+extern "C" IOService *openvmm_hid_allocate_touch(void) {
+    OpenVmmHidDevice *device = new OpenVmmHidDevice;
+    if (device) device->setKind(kKindTouch);
+    return device;
+}
+
+extern "C" void openvmm_hid_publish(IOService *keyboard, IOService *tablet, IOService *touch) {
     if (keyboard)
         __atomic_store_n(&gKeyboard, static_cast<OpenVmmHidDevice *>(keyboard), __ATOMIC_RELEASE);
     if (tablet)
         __atomic_store_n(&gTablet, static_cast<OpenVmmHidDevice *>(tablet), __ATOMIC_RELEASE);
+    if (touch)
+        __atomic_store_n(&gTouch, static_cast<OpenVmmHidDevice *>(touch), __ATOMIC_RELEASE);
 }
 
 extern "C" void openvmm_hid_post_key(uint32_t usage_page, uint32_t usage, uint32_t down) {
@@ -261,4 +411,10 @@ extern "C" void openvmm_hid_post_wheel(int32_t notches_up, int32_t notches_left,
                                        int32_t fine_left) {
     OpenVmmHidDevice *device = __atomic_load_n(&gTablet, __ATOMIC_ACQUIRE);
     if (device) device->postWheel(notches_up, notches_left, fine_up, fine_left);
+}
+
+extern "C" void openvmm_hid_post_touch(const int32_t *xs, const int32_t *ys, const uint32_t *ids,
+                                       uint32_t count, uint32_t mode_width, uint32_t mode_height) {
+    OpenVmmHidDevice *device = __atomic_load_n(&gTouch, __ATOMIC_ACQUIRE);
+    if (device) device->postTouch(xs, ys, ids, count, mode_width, mode_height);
 }

@@ -2004,6 +2004,11 @@
 // the host sends [`RGFX_EVT_WHEEL`] as the wheel or touchpad scrolls.
 #define RGFX_FEATURE_EXT_INPUT_WHEEL (1 << 19)
 
+// `FEATURES_EXT` bit 20, feature bit 84, `INPUT_TOUCHSCREEN`, taken in
+// [`RGFX_REG_DRIVER_FEATURES_EXT`]. A host with a window offers it, and where the guest took it,
+// the host sends [`RGFX_EVT_TOUCHSCREEN`] as fingers touch the host's touchscreen.
+#define RGFX_FEATURE_EXT_INPUT_TOUCHSCREEN (1 << 20)
+
 // `GUEST_CLOCK`, WO: what the guest's kext does at a [`RGFX_EVT_RESUMED`]. An arm64 guest's kext
 // writes [`RGFX_GUEST_CLOCK_SETS`] once a start, so the host knows that the guest makes up for time
 // its counter does not count; and each kext writes [`RGFX_GUEST_CLOCK_SET`] or
@@ -2350,6 +2355,11 @@
 // Event `WHEEL` ([`RgfxWheel`]), sent only to a guest that took [`RGFX_FEATURE_EXT_INPUT_WHEEL`]:
 // the host's wheel or touchpad scrolled, as notches and as a precise distance.
 #define RGFX_EVT_WHEEL 270
+
+// Event `TOUCHSCREEN` ([`RgfxTouchscreen`]), sent only to a guest that took
+// [`RGFX_FEATURE_EXT_INPUT_TOUCHSCREEN`]: every finger on the host's touchscreen now, at their
+// pixels of the guest's mode (`mode_width` by `mode_height`).
+#define RGFX_EVT_TOUCHSCREEN 271
 
 // `COMPLETE`'s status: the command was done.
 #define RGFX_STATUS_OK 0
@@ -3394,6 +3404,9 @@
 
 // Half its height, in 1/100 mm.
 #define RGFX_TOUCH_HALF_HEIGHT 5700
+
+// The most fingers a [`RgfxTouchscreen`] holds.
+#define RGFX_TOUCHSCREEN_MAX 10
 
 // [`RgfxPointerOver`]'s `buttons`: the left button held.
 #define RGFX_POINTER_BUTTON_LEFT (1 << 0)
@@ -6050,6 +6063,22 @@ typedef struct {
   uint64_t obj_id;
 } RgfxIcbWrite;
 
+// `KEY`: a key of the host's keyboard went down or up. Sent only to a guest that took
+// [`RGFX_FEATURE_EXT_INPUT_KEY`]. `value` 1 is down and 0 up; a held key is one down, and the
+// guest's own key repeat applies.
+typedef struct {
+  // [`RGFX_EVT_KEY`], `seqno` 0.
+  RgfxMsgHeader header;
+  // The HID usage page: 0x07, the keyboard page.
+  uint32_t usage_page;
+  // The HID usage in that page.
+  uint32_t usage;
+  // 1 where the key went down, 0 where it went up.
+  uint32_t value;
+  // 0.
+  uint32_t reserved_14;
+} RgfxKey;
+
 // `LIBRARY_CREATE`: a library from `byte_length` bytes of `.metallib` or AIR
 // that follow this header at [`RGFX_LIBRARY_BYTES_OFFSET`], forwarded to the
 // host unchanged. The message's `size` is `RGFX_LIBRARY_BYTES_OFFSET +
@@ -7091,6 +7120,26 @@ typedef struct {
   // The `RGFX_PIPELINE_REFLECT_*` flags.
   uint32_t flags;
 } RgfxPipelineReflection;
+
+// `POINTER_ABS`: the host's pointer is at (`x`, `y`) of the guest's mode (`mode_width` by
+// `mode_height`), in its pixels, and holds the `RGFX_POINTER_BUTTON_*` `buttons`. Sent only to a
+// guest that took [`RGFX_FEATURE_EXT_INPUT_POINTER`].
+typedef struct {
+  // [`RGFX_EVT_POINTER_ABS`], `seqno` 0.
+  RgfxMsgHeader header;
+  // The pointer's column, 0 up to `mode_width`.
+  int32_t x;
+  // The pointer's row, 0 up to `mode_height`.
+  int32_t y;
+  // The guest's mode width in pixels.
+  uint32_t mode_width;
+  // The guest's mode height in pixels.
+  uint32_t mode_height;
+  // The buttons held: `RGFX_POINTER_BUTTON_*` bits.
+  uint32_t buttons;
+  // 0.
+  uint32_t reserved_20;
+} RgfxPointerAbs;
 
 // `POINTER_LOOK`: the host's pointer, over display `display`'s window, moved the guest's tablet
 // while the guest hides its cursor on every display: the guest looks where its hidden cursor
@@ -8521,56 +8570,37 @@ typedef struct {
   uint32_t reserved_54;
 } RgfxTouches;
 
-// `KEY`: a key of the host's keyboard went down or up. Sent only to a guest that took
-// [`RGFX_FEATURE_EXT_INPUT_KEY`]. `value` 1 is down and 0 up; a held key is one down, and the
-// guest's own key repeat applies.
+// One finger of a [`RgfxTouchscreen`].
 typedef struct {
-  // [`RGFX_EVT_KEY`], `seqno` 0.
-  RgfxMsgHeader header;
-  // The HID usage page: 0x07, the keyboard page.
-  uint32_t usage_page;
-  // The HID usage in that page.
-  uint32_t usage;
-  // 1 where the key went down, 0 where it went up.
-  uint32_t value;
+  // Which finger it is: the same from its touch to its lift, and no other's of the event.
+  uint32_t id;
   // 0.
-  uint32_t reserved_14;
-} RgfxKey;
-
-// `POINTER_ABS`: the host's pointer is at (`x`, `y`) of the guest's mode (`mode_width` by
-// `mode_height`), in its pixels, and holds the `RGFX_POINTER_BUTTON_*` `buttons`. Sent only to a
-// guest that took [`RGFX_FEATURE_EXT_INPUT_POINTER`].
-typedef struct {
-  // [`RGFX_EVT_POINTER_ABS`], `seqno` 0.
-  RgfxMsgHeader header;
-  // The pointer's column, 0 up to `mode_width`.
+  uint32_t reserved;
+  // Its column, in pixels of the guest's mode, 0 up to `mode_width`.
   int32_t x;
-  // The pointer's row, 0 up to `mode_height`.
+  // Its row, in pixels of the guest's mode, 0 up to `mode_height`.
   int32_t y;
+} RgfxTouchscreenFinger;
+
+// `TOUCHSCREEN`: every finger on the host's touchscreen (a touch screen, direct), `count` of them
+// in `fingers` at their pixels of the guest's mode (`mode_width` by `mode_height`). Each one is
+// the whole set now: a finger of the last `TOUCHSCREEN` that this one leaves out has lifted, and
+// one it did not have has touched. Sent only to a guest that took
+// [`RGFX_FEATURE_EXT_INPUT_TOUCHSCREEN`].
+typedef struct {
+  // [`RGFX_EVT_TOUCHSCREEN`], `seqno` 0.
+  RgfxMsgHeader header;
+  // The fingers in `fingers`, at most [`RGFX_TOUCHSCREEN_MAX`]; those past them are 0.
+  uint32_t count;
   // The guest's mode width in pixels.
   uint32_t mode_width;
   // The guest's mode height in pixels.
   uint32_t mode_height;
-  // The buttons held: `RGFX_POINTER_BUTTON_*` bits.
-  uint32_t buttons;
+  // The fingers.
+  RgfxTouchscreenFinger fingers[RGFX_TOUCHSCREEN_MAX];
   // 0.
-  uint32_t reserved_20;
-} RgfxPointerAbs;
-
-// `WHEEL`: the host's wheel or touchpad scrolled. Sent only to a guest that took
-// [`RGFX_FEATURE_EXT_INPUT_WHEEL`].
-typedef struct {
-  // [`RGFX_EVT_WHEEL`], `seqno` 0.
-  RgfxMsgHeader header;
-  // Wheel notches, above 0 up (away from the person).
-  int32_t notches_up;
-  // Wheel notches, above 0 left.
-  int32_t notches_left;
-  // The precise distance up, in 1/256 point, above 0 up.
-  int32_t fine_up;
-  // The precise distance left, in 1/256 point, above 0 left.
-  int32_t fine_left;
-} RgfxWheel;
+  uint32_t reserved_bc;
+} RgfxTouchscreen;
 
 // One `Managed` buffer an [`RGFX_OP_UPLOADS_WRITTEN`] names, and the bytes its command buffer
 // wrote there from its start.
@@ -8977,5 +9007,20 @@ typedef struct {
   // Its planes, those past `plane_count` (past 1 for a surface without planes) zero.
   RgfxVtSurfacePlane planes[RGFX_VT_SURFACE_PLANES];
 } RgfxVtSurface;
+
+// `WHEEL`: the host's wheel or touchpad scrolled. Sent only to a guest that took
+// [`RGFX_FEATURE_EXT_INPUT_WHEEL`].
+typedef struct {
+  // [`RGFX_EVT_WHEEL`], `seqno` 0.
+  RgfxMsgHeader header;
+  // Wheel notches, above 0 up (away from the person).
+  int32_t notches_up;
+  // Wheel notches, above 0 left.
+  int32_t notches_left;
+  // The precise distance up, in 1/256 point, above 0 up.
+  int32_t fine_up;
+  // The precise distance left, in 1/256 point, above 0 left.
+  int32_t fine_left;
+} RgfxWheel;
 
 #endif  /* REIMS_GRAPHICS_WIRE_H */

@@ -16,7 +16,8 @@ extern "C" void openvmm_hid_static_init(void) __asm__("__GLOBAL__sub_I_OpenVmmHi
 extern "C" void rgfx_trackpad_static_init(void) __asm__("__GLOBAL__sub_I_RgfxTrackpadDevice.cpp");
 extern "C" IOService *openvmm_hid_allocate_keyboard(void);
 extern "C" IOService *openvmm_hid_allocate_tablet(void);
-extern "C" void openvmm_hid_publish(IOService *keyboard, IOService *tablet);
+extern "C" IOService *openvmm_hid_allocate_touch(void);
+extern "C" void openvmm_hid_publish(IOService *keyboard, IOService *tablet, IOService *touch);
 
 namespace {
 
@@ -77,9 +78,10 @@ void openvmmHidBootstrap(void *, wait_result_t) {
     }
     IOService *keyboard = startDevice(openvmm_hid_allocate_keyboard(), resource);
     IOService *tablet = startDevice(openvmm_hid_allocate_tablet(), resource);
-    openvmm_hid_publish(keyboard, tablet);
-    IOLog("OpenVmmHid: IOHIDFamily %d, IOHIDEventDriver %d, AppleMultitouchDriver %d, keyboard %p, tablet %p\n",
-          static_cast<int>(family), eventDriver, multitouch, keyboard, tablet);
+    IOService *touch = startDevice(openvmm_hid_allocate_touch(), resource);
+    openvmm_hid_publish(keyboard, tablet, touch);
+    IOLog("OpenVmmHid: IOHIDFamily %d, IOHIDEventDriver %d, AppleMultitouchDriver %d, keyboard %p, tablet %p, touch %p\n",
+          static_cast<int>(family), eventDriver, multitouch, keyboard, tablet, touch);
     OSSafeReleaseNULL(resource);
 }
 
