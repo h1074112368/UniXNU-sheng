@@ -127,7 +127,6 @@ struct OpenVmmNetDevice {
         write32(offset, static_cast<uint32_t>(value));
         write32(offset + 4, static_cast<uint32_t>(value >> 32));
     }
-    uint8_t read8(unsigned offset) const { return *reinterpret_cast<volatile uint8_t *>(registers + offset); }
 
     bool discover();
     bool open(uint64_t address);
@@ -258,7 +257,14 @@ bool OpenVmmNetDevice::negotiate()
         reset();
         return false;
     }
-    if (ackLow & kNetFeatureMac) for (unsigned i = 0; i < sizeof mac; ++i) mac[i] = read8(kRegConfig + i);
+    if (ackLow & kNetFeatureMac) {
+        // 32-bit config reads only: WHP on this host rejects byte-sized MMIO intercepts (syndrome 0 -> fatal error).
+        const uint32_t low = read32(kRegConfig);
+        const uint32_t high = read32(kRegConfig + 4);
+        for (unsigned i = 0; i < 4; ++i) mac[i] = static_cast<uint8_t>(low >> (8 * i));
+        mac[4] = static_cast<uint8_t>(high);
+        mac[5] = static_cast<uint8_t>(high >> 8);
+    }
     static const uint8_t fallback[6] = {0x02, 0x52, 0x47, 0x46, 0x00, 0x01};
     if ((mac[0] & 1) != 0 || (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) == 0) memcpy(mac, fallback, sizeof mac);
     if (!setupQueue(rx, kQueueRx) || !setupQueue(tx, kQueueTx)) { reset(); return false; }
