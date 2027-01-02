@@ -73,6 +73,14 @@ inline UInt32 field32(const volatile UInt8 *payload, UInt32 offset)
 	return *reinterpret_cast<const volatile UInt32 *>(payload + offset);
 }
 
+extern "C" void openvmm_hid_post_key(uint32_t usage_page, uint32_t usage, uint32_t down);
+extern "C" void openvmm_hid_post_pointer(int32_t x, int32_t y, uint32_t mode_width, uint32_t mode_height,
+                                         uint32_t buttons);
+extern "C" void openvmm_hid_post_wheel(int32_t notches_up, int32_t notches_left, int32_t fine_up,
+                                       int32_t fine_left);
+// Bit per input event kind whose first arrival is logged, so a serial log shows the wire path lives.
+volatile uint32_t rgfxInputLogged = 0;
+
 struct ControlWords {
 	volatile UInt8 *rings;
 	void data(UInt32 at, UInt64 word, bool) { *reinterpret_cast<volatile UInt64 *>(rings + at) = word; }
@@ -94,7 +102,8 @@ constexpr uint64_t kCarriedFeatures =
 constexpr uint32_t kCarriedExt = RGFX_FEATURE_EXT_SURFACE_HOLD | RGFX_FEATURE_EXT_QUEUE_COUNT |
                                  RGFX_FEATURE_EXT_TEXTURE_CREATOR | RGFX_FEATURE_EXT_RESUMED |
                                  RGFX_FEATURE_EXT_MANAGED_PLACE | RGFX_FEATURE_EXT_MANAGED_OWN_COPY |
-                                 RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES;
+                                 RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES | RGFX_FEATURE_EXT_INPUT_KEY |
+                                 RGFX_FEATURE_EXT_INPUT_POINTER | RGFX_FEATURE_EXT_INPUT_WHEEL;
 
 } // namespace
 
@@ -755,6 +764,43 @@ void ReimsGraphics::handleEvent(UInt32 type, UInt64 seqno, const volatile UInt8 
 	case RGFX_EVT_SURFACE_HOLD_LOWERED:
 		// The host lowered a hold word a CPU lock waits on: the pass's end wakes the waiting locks (queueInterrupt).
 		return;
+	case RGFX_EVT_KEY: {
+		if (size < 16)
+			return;
+		UInt32 page = field32(payload, 0);
+		UInt32 usage = field32(payload, 4);
+		UInt32 value = field32(payload, 8);
+		if ((__atomic_fetch_or(&rgfxInputLogged, 1u, __ATOMIC_RELAXED) & 1u) == 0)
+			IOLog("ReimsGraphics: input KEY page 0x%x usage 0x%x value %u\n", page, usage, value);
+		openvmm_hid_post_key(page, usage, value);
+		return;
+	}
+	case RGFX_EVT_POINTER_ABS: {
+		if (size < 24)
+			return;
+		int32_t x = static_cast<int32_t>(field32(payload, 0));
+		int32_t y = static_cast<int32_t>(field32(payload, 4));
+		UInt32 width = field32(payload, 8);
+		UInt32 height = field32(payload, 12);
+		UInt32 buttons = field32(payload, 16);
+		if ((__atomic_fetch_or(&rgfxInputLogged, 2u, __ATOMIC_RELAXED) & 2u) == 0)
+			IOLog("ReimsGraphics: input POINTER_ABS %d,%d of %ux%u buttons 0x%x\n", x, y, width,
+			      height, buttons);
+		openvmm_hid_post_pointer(x, y, width, height, buttons);
+		return;
+	}
+	case RGFX_EVT_WHEEL: {
+		if (size < 16)
+			return;
+		int32_t up = static_cast<int32_t>(field32(payload, 0));
+		int32_t left = static_cast<int32_t>(field32(payload, 4));
+		int32_t fineUp = static_cast<int32_t>(field32(payload, 8));
+		int32_t fineLeft = static_cast<int32_t>(field32(payload, 12));
+		if ((__atomic_fetch_or(&rgfxInputLogged, 4u, __ATOMIC_RELAXED) & 4u) == 0)
+			IOLog("ReimsGraphics: input WHEEL up %d left %d fine %d,%d\n", up, left, fineUp, fineLeft);
+		openvmm_hid_post_wheel(up, left, fineUp, fineLeft);
+		return;
+	}
 	case RGFX_EVT_DISPLAY_CHANGED:
 	case RGFX_EVT_RESUMED:
 		return;

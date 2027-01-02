@@ -1989,6 +1989,21 @@
 // then refused in the guest. Used with no take. Every host offers it.
 #define RGFX_FEATURE_EXT_MESSAGE_IN_BLOCK (1 << 16)
 
+// `FEATURES_EXT` bit 17, feature bit 81, `INPUT_KEY`, taken in
+// [`RGFX_REG_DRIVER_FEATURES_EXT`]. A host with a window offers it, and where the guest took it,
+// the host sends [`RGFX_EVT_KEY`] as the person types at the host's keyboard.
+#define RGFX_FEATURE_EXT_INPUT_KEY (1 << 17)
+
+// `FEATURES_EXT` bit 18, feature bit 82, `INPUT_POINTER`, taken in
+// [`RGFX_REG_DRIVER_FEATURES_EXT`]. A host with a window offers it, and where the guest took it,
+// the host sends [`RGFX_EVT_POINTER_ABS`] as the host's pointer moves, clicks or drags.
+#define RGFX_FEATURE_EXT_INPUT_POINTER (1 << 18)
+
+// `FEATURES_EXT` bit 19, feature bit 83, `INPUT_WHEEL`, taken in
+// [`RGFX_REG_DRIVER_FEATURES_EXT`]. A host with a window offers it, and where the guest took it,
+// the host sends [`RGFX_EVT_WHEEL`] as the wheel or touchpad scrolls.
+#define RGFX_FEATURE_EXT_INPUT_WHEEL (1 << 19)
+
 // `GUEST_CLOCK`, WO: what the guest's kext does at a [`RGFX_EVT_RESUMED`]. An arm64 guest's kext
 // writes [`RGFX_GUEST_CLOCK_SETS`] once a start, so the host knows that the guest makes up for time
 // its counter does not count; and each kext writes [`RGFX_GUEST_CLOCK_SET`] or
@@ -2321,6 +2336,20 @@
 // ([`RGFX_CMD_SCROLL_DEVICES`]) take it ([`RGFX_SCROLL_DEVICE_TOUCHES`]): where the fingers of a
 // gesture on the host's touchpad are now, for the guest's own trackpad.
 #define RGFX_EVT_TOUCHES 267
+
+// Event `KEY` ([`RgfxKey`]), sent only to a guest that took [`RGFX_FEATURE_EXT_INPUT_KEY`]: a key
+// of the host's keyboard went down or up, as a usage of `usage_page` (0x07, the keyboard page)
+// with `value` 1 down and 0 up.
+#define RGFX_EVT_KEY 268
+
+// Event `POINTER_ABS` ([`RgfxPointerAbs`]), sent only to a guest that took
+// [`RGFX_FEATURE_EXT_INPUT_POINTER`]: the host's pointer is at (`x`, `y`) in the pixels of the
+// guest's mode (`mode_width` by `mode_height`), with `buttons` held.
+#define RGFX_EVT_POINTER_ABS 269
+
+// Event `WHEEL` ([`RgfxWheel`]), sent only to a guest that took [`RGFX_FEATURE_EXT_INPUT_WHEEL`]:
+// the host's wheel or touchpad scrolled, as notches and as a precise distance.
+#define RGFX_EVT_WHEEL 270
 
 // `COMPLETE`'s status: the command was done.
 #define RGFX_STATUS_OK 0
@@ -8491,6 +8520,57 @@ typedef struct {
   // 0.
   uint32_t reserved_54;
 } RgfxTouches;
+
+// `KEY`: a key of the host's keyboard went down or up. Sent only to a guest that took
+// [`RGFX_FEATURE_EXT_INPUT_KEY`]. `value` 1 is down and 0 up; a held key is one down, and the
+// guest's own key repeat applies.
+typedef struct {
+  // [`RGFX_EVT_KEY`], `seqno` 0.
+  RgfxMsgHeader header;
+  // The HID usage page: 0x07, the keyboard page.
+  uint32_t usage_page;
+  // The HID usage in that page.
+  uint32_t usage;
+  // 1 where the key went down, 0 where it went up.
+  uint32_t value;
+  // 0.
+  uint32_t reserved_14;
+} RgfxKey;
+
+// `POINTER_ABS`: the host's pointer is at (`x`, `y`) of the guest's mode (`mode_width` by
+// `mode_height`), in its pixels, and holds the `RGFX_POINTER_BUTTON_*` `buttons`. Sent only to a
+// guest that took [`RGFX_FEATURE_EXT_INPUT_POINTER`].
+typedef struct {
+  // [`RGFX_EVT_POINTER_ABS`], `seqno` 0.
+  RgfxMsgHeader header;
+  // The pointer's column, 0 up to `mode_width`.
+  int32_t x;
+  // The pointer's row, 0 up to `mode_height`.
+  int32_t y;
+  // The guest's mode width in pixels.
+  uint32_t mode_width;
+  // The guest's mode height in pixels.
+  uint32_t mode_height;
+  // The buttons held: `RGFX_POINTER_BUTTON_*` bits.
+  uint32_t buttons;
+  // 0.
+  uint32_t reserved_20;
+} RgfxPointerAbs;
+
+// `WHEEL`: the host's wheel or touchpad scrolled. Sent only to a guest that took
+// [`RGFX_FEATURE_EXT_INPUT_WHEEL`].
+typedef struct {
+  // [`RGFX_EVT_WHEEL`], `seqno` 0.
+  RgfxMsgHeader header;
+  // Wheel notches, above 0 up (away from the person).
+  int32_t notches_up;
+  // Wheel notches, above 0 left.
+  int32_t notches_left;
+  // The precise distance up, in 1/256 point, above 0 up.
+  int32_t fine_up;
+  // The precise distance left, in 1/256 point, above 0 left.
+  int32_t fine_left;
+} RgfxWheel;
 
 // One `Managed` buffer an [`RGFX_OP_UPLOADS_WRITTEN`] names, and the bytes its command buffer
 // wrote there from its start.

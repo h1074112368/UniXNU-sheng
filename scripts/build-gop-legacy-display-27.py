@@ -532,13 +532,37 @@ while i < len(hid_command):
         keyboard_command.append(value)
     i += 1
 run(keyboard_command, cwd=r['directory'])
+# OpenVMM host input: an IOHIDDevice keyboard and absolute tablet (OpenVmmHidDevice.cpp), built with the same
+# command and PAC-checked with the others below, and the thread that brings them up (OpenVmmHidProbe.cpp).
+OPENVMM_HID_DIR = OUT / 'openvmm-hid'
+OPENVMM_HID_DIR.mkdir(exist_ok=True)
+
+
+def openvmm_hid_compile(source_name, stem):
+    command, i = [], 0
+    while i < len(hid_command):
+        value = hid_command[i]
+        if value == hid_source:
+            command.append(str(ROOT / 'kits/sheng' / source_name))
+        elif value in ('-o', '-MF'):
+            command += [value, str(OPENVMM_HID_DIR / (stem + ('.o' if value == '-o' else '.d')))]
+            i += 1
+        elif value != '-DNATIVE_HID_SOURCE_API=1':
+            command.append(value)
+        i += 1
+    command += ['-Oz', '-I', str(ROOT / 'kits/sheng')]
+    run(command, cwd=r['directory'])
+
+
+openvmm_hid_compile('OpenVmmHidDevice.cpp', 'OpenVmmHidDevice')
+openvmm_hid_compile('OpenVmmHidProbe.cpp', 'OpenVmmHidProbe')
 hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
 by_diversity = {}
 for i, (_, d) in enumerate(hid_slots):
     by_diversity.setdefault(d, []).append(i)
 hid_vtables = []
 slot_of = {}
-for hid_object in (SRC / 'NativeHidInput.o', KEYBOARD_DIR / 'KeyboardCover.o'):
+for hid_object in (SRC / 'NativeHidInput.o', KEYBOARD_DIR / 'KeyboardCover.o', OPENVMM_HID_DIR / 'OpenVmmHidDevice.o'):
     hid_raw = hid_object.read_bytes()
     hid_found = object_symbols(hid_raw)
     vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
@@ -586,9 +610,12 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
 keyboard_late = KEYBOARD_DIR / 'KeyboardCover.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_KeyboardCover.cpp',
      KEYBOARD_DIR / 'KeyboardCover.o', keyboard_late])
+openvmm_hid_late = OPENVMM_HID_DIR / 'OpenVmmHidDevice.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_OpenVmmHidDevice.cpp',
+     OPENVMM_HID_DIR / 'OpenVmmHidDevice.o', openvmm_hid_late])
 hid_probe = ROOT / 'kits/sheng/HidInputProbe.cpp'
 compile_cpp(hid_probe, OUT / 'HidInputProbe.o')
-input_objects = [hid_late, keyboard_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o'] + \
+input_objects = [hid_late, keyboard_late, openvmm_hid_late, OPENVMM_HID_DIR / 'OpenVmmHidProbe.o', OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o'] + \
     [SRC / (stem + '.o') for stem in ('TouchProbe', 'ButtonProbe', 'GeniSpi', 'NvtProtocol', 'NvtTouchCore', 'NvtFirmware')]
 print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
 # macOS native ALS IOHIDEventService (ShengAlsHidService.cpp): compiled with the same pinned public IOHIDFamily
