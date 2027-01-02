@@ -124,6 +124,16 @@ public:
         return *out ? kIOReturnSuccess : kIOReturnNoMemory;
     }
 
+    // No feature reports: a caller that asks (macOS's Keyboard Setup Assistant queries the keyboard's
+    // features as it starts) is answered at once, not left waiting on a report the virtual device
+    // never sends.
+    IOReturn getReport(IOMemoryDescriptor *, IOHIDReportType, IOOptionBits) override {
+        return kIOReturnUnsupported;
+    }
+    IOReturn setReport(IOMemoryDescriptor *, IOHIDReportType, IOOptionBits) override {
+        return kIOReturnSuccess;
+    }
+
     bool start(IOService *provider) override {
         inputLoop = IOWorkLoop::workLoop();
         if (!inputLoop) return false;
