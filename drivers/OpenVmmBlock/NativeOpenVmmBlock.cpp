@@ -281,6 +281,8 @@ volatile uint32_t native_ufs_integrity_failures = 0;
 static OpenVmmVirtioBlock *gRootDisk = nullptr;
 // A second, writable virtio-mmio disk (when attached) backs the persistent Data window.
 static OpenVmmVirtioBlock *gDataDisk = nullptr;
+// A third writable disk, when attached, is published as a plain raw read-write block device (development volume).
+static OpenVmmVirtioBlock *gDevDisk = nullptr;
 static uint64_t gStoreRegionFirst = 0, gStoreRegionBlocks = 0;
 static OpenVmmVirtioBlock gVirtioDevices[4];
 static unsigned gVirtioDeviceCount = 0;
@@ -441,6 +443,8 @@ class NativeOpenVmmBlock : public IOBlockStorageDevice {
   uint32_t bounceFree = 0;
   IOLock *windowLock = nullptr;
   bool online = false;
+  OpenVmmVirtioBlock *raw = nullptr;
+  IOReturn rawReadWrite (IOMemoryDescriptor *, UInt64, UInt64, IOStorageCompletion *);
   uint8_t *takeBounce ()
   {
     IOLockLock (windowLock);
@@ -480,6 +484,7 @@ public:
 #endif
   const char *windowLabel () const { return label; }
   bool configure (const char *name, uint64_t absoluteOffset, uint64_t size);
+  bool configureRaw (OpenVmmVirtioBlock *disk, const char *name, uint64_t size);
   bool start (IOService *provider) override;
   void free () override;
   IOReturn doEjectMedia () override { return kIOReturnUnsupported; }
@@ -488,7 +493,7 @@ public:
   char *getVendorString () override { return const_cast<char *> ("NativeOpenVmm"); }
   char *getProductString () override { return label; }
   char *getRevisionString () override { return const_cast<char *> ("1.0"); }
-  char *getAdditionalDeviceInfoString () override { return const_cast<char *> ("OpenVMM virtio-mmio SHNGROOT window, read-only"); }
+  char *getAdditionalDeviceInfoString () override { return raw ? const_cast<char *> ("OpenVMM virtio-mmio raw disk, read-write") : const_cast<char *> ("OpenVMM virtio-mmio SHNGROOT window, read-only"); }
   IOReturn reportBlockSize (UInt64 *value) override { *value = 512; return kIOReturnSuccess; }
   IOReturn reportEjectability (bool *value) override { *value = false; return kIOReturnSuccess; }
   IOReturn reportMaxValidBlock (UInt64 *value) override { *value = bytes / 512 - 1; return kIOReturnSuccess; }
@@ -496,7 +501,7 @@ public:
     *present = online; if (changed) *changed = false; return kIOReturnSuccess;
   }
   IOReturn reportRemovability (bool *value) override { *value = false; return kIOReturnSuccess; }
-  IOReturn reportWriteProtection (bool *value) override { *value = true; return kIOReturnSuccess; }
+  IOReturn reportWriteProtection (bool *value) override { *value = raw == nullptr; return kIOReturnSuccess; }
   IOReturn doSynchronizeCache () override { return online ? kIOReturnSuccess : kIOReturnNotReady; }
   IOReturn doSynchronize (UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache (); }
   IOReturn getWriteCacheState (bool *value) override { *value = false; return kIOReturnSuccess; }
@@ -545,6 +550,23 @@ bool NativeOpenVmmBlock::configure (const char *name, uint64_t absoluteOffset, u
 #else
   return true;
 #endif
+}
+
+bool NativeOpenVmmBlock::configureRaw (OpenVmmVirtioBlock *disk, const char *name, uint64_t size)
+{
+  if (!disk || !disk->ready () || !name || !size) return false;
+  strlcpy (label, name, sizeof (label));
+  absolute = 0;
+  bytes = size;
+  raw = disk;
+  windowLock = IOLockAlloc ();
+  if (!windowLock) return false;
+  for (unsigned k = 0; k < kBounces; ++k) {
+    bounces[k] = static_cast<uint8_t *> (IOMalloc (kDataMax));
+    if (!bounces[k]) { if (!k) return false; break; }
+    bounceFree |= 1U << k;
+  }
+  return true;
 }
 
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
@@ -764,6 +786,7 @@ bool NativeOpenVmmBlock::start (IOService *provider)
 IOReturn NativeOpenVmmBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
                                                IOStorageAttributes *, IOStorageCompletion *completion)
 {
+  if (raw) return rawReadWrite (buffer, block, count, completion);
   if (!buffer || !completion || !completion->action || !count || block >= bytes / 512 ||
       count > bytes / 512 - block || buffer->getLength () < count * 512) return kIOReturnBadArgument;
   if (buffer->getDirection () != kIODirectionIn) return kIOReturnNotWritable;
@@ -829,8 +852,66 @@ IOReturn NativeOpenVmmBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt6
   return kIOReturnSuccess;
 }
 
+// Byte-addressed read/write of a whole virtio-mmio disk without verification; unaligned or sub-page requests
+// read-modify-write the overlapping 4 KiB pages through the shared bounce buffers.
+IOReturn NativeOpenVmmBlock::rawReadWrite (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
+                                           IOStorageCompletion *completion)
+{
+  if (!buffer || !completion || !completion->action || !count || block >= bytes / 512 ||
+      count > bytes / 512 - block || buffer->getLength () < count * 512) return kIOReturnBadArgument;
+  const IODirection direction = buffer->getDirection ();
+  const bool write = direction == kIODirectionOut;
+  if (!write && direction != kIODirectionIn) return kIOReturnNotWritable;
+  if (!online) return kIOReturnNotReady;
+  const uint64_t offset = block * 512, length = count * 512;
+  uint8_t *bounce = takeBounce ();
+  IOReturn result = kIOReturnSuccess;
+  uint64_t done = 0;
+  if ((offset & 4095) == 0 && (length & 4095) == 0) {
+    while (done < length) {
+      const uint32_t chunk = static_cast<uint32_t> (length - done > kDataMax ? kDataMax : length - done);
+      const uint64_t lba = (offset + done) / 4096;
+      if (write) {
+        result = buffer->readBytes (done, bounce, chunk);
+        if (result == kIOReturnSuccess) result = raw->write4k (lba, chunk / 4096, bounce);
+      } else {
+        result = raw->read4k (lba, chunk / 4096, bounce);
+        if (result == kIOReturnSuccess) result = buffer->writeBytes (done, bounce, chunk);
+      }
+      if (result != kIOReturnSuccess) break;
+      done += chunk;
+    }
+  } else {
+    while (done < length) {
+      const uint64_t at = offset + done;
+      const uint64_t page = at & ~4095ULL;
+      const uint32_t inPage = static_cast<uint32_t> (at - page);
+      const uint64_t remaining = length - done;
+      const uint32_t slice = static_cast<uint32_t> (remaining < 4096 - inPage ? remaining : 4096 - inPage);
+      result = raw->read4k (page / 4096, 1, bounce);
+      if (result != kIOReturnSuccess) break;
+      if (write) {
+        result = buffer->readBytes (done, bounce + inPage, slice);
+        if (result == kIOReturnSuccess) result = raw->write4k (page / 4096, 1, bounce);
+      } else {
+        result = buffer->writeBytes (done, bounce + inPage, slice);
+      }
+      if (result != kIOReturnSuccess) break;
+      done += slice;
+    }
+  }
+  giveBounce (bounce);
+  if (result != kIOReturnSuccess) {
+    __atomic_fetch_add (&native_ufs_block_failures, 1, __ATOMIC_RELAXED);
+    IOLog ("NativeOpenVmm: raw disk %s failed at block %llu result %08x\n", write ? "write" : "read", block, result);
+  }
+  completion->action (completion->target, completion->parameter, result, done);
+  return kIOReturnSuccess;
+}
+
 void NativeOpenVmmBlock::free ()
 {
+  raw = nullptr;
   for (unsigned k = 0; k < kBounces; ++k) {
     if (bounces[k]) IOFree (bounces[k], kDataMax);
     bounces[k] = nullptr;
@@ -1004,12 +1085,15 @@ static OpenVmmVirtioBlock *discoverRootDisk (const char **why)
     }
     if (!chosen && !device->readOnly && !gDataDisk) gDataDisk = device;
     else if (chosen && device != chosen && !device->readOnly && !gDataDisk) gDataDisk = device;
+    else if (device != chosen && !device->readOnly && device != gDataDisk && !gDevDisk) gDevDisk = device;
   }
   iterator->release ();
   gRootDisk = chosen;
   if (!chosen) *why = "no virtio-mmio block device with a valid SHNGROOT userdata image";
   else if (gDataDisk)
     IOLog ("NativeOpenVmm: persistent Data disk phys=%llx capacity=%llu sectors\n", gDataDisk->physical, gDataDisk->capacity);
+  if (gDevDisk)
+    IOLog ("NativeOpenVmm: raw dev disk phys=%llx capacity=%llu sectors\n", gDevDisk->physical, gDevDisk->capacity);
   return chosen;
 }
 
@@ -1066,6 +1150,20 @@ bool NativeOpenVmm::startRoot (IOService *provider)
     rootDiagnosticFailure ("root IOService start failed");
     IOFree (layout, sizeof (RootLayout));
     return false;
+  }
+  if (gDevDisk) {
+    NativeOpenVmmBlock *dev = OSTypeAlloc (NativeOpenVmmBlock);
+    bool attached = false;
+    if (!dev || !dev->init (static_cast<OSDictionary *> (nullptr)) ||
+        !dev->configureRaw (gDevDisk, "OpenVmm DevDisk", gDevDisk->capacity * 512) ||
+        !(attached = dev->attach (this)) || !dev->start (this)) {
+      if (attached) dev->detach (this);
+      OSSafeReleaseNULL (dev);
+      IOLog ("NativeOpenVmm: raw dev disk not published\n");
+    } else {
+      dev->retain ();
+      IOLog ("NativeOpenVmm: published raw dev disk, %llu sectors\n", gDevDisk->capacity);
+    }
   }
   gPending = 0;
   gPendingProvider = this;
