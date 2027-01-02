@@ -59,6 +59,10 @@ const uint8_t kTouchDescriptor[] = {
     0x09, 0x54, 0x75, 0x08, 0x95, 0x01, 0x15, 0x00, 0x26, 0xff, 0x00, 0x81, 0x02, 0xc0
 };
 const uint32_t kTouchFingers = 10;
+// Contact identifiers the digitizer report gives fingers, from 0: macOS's touch pipeline takes a
+// digitizer contact for a path of its own and refuses any whose identifier is 30 or more
+// (BackBoardHIDTouchEventProcessor, MAX_PATH_COUNT).
+const uint32_t kTouchContactMax = 30;
 
 enum : uint32_t { kKindKeyboard = 0, kKindTablet = 1, kKindTouch = 2 };
 enum : int32_t { kAxisMax = 32767, kFinePerNotch = 2560 };
@@ -77,7 +81,8 @@ class OpenVmmHidDevice : public IOHIDDevice {
     uint8_t buttons = 0;
     int32_t fineUp = 0;
     int32_t fineLeft = 0;
-    int32_t touchPrevIds[kTouchFingers] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    int32_t touchPrevRaw[kTouchFingers] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    uint8_t touchPrevCid[kTouchFingers] = {};
     uint16_t touchPrevX[kTouchFingers] = {};
     uint16_t touchPrevY[kTouchFingers] = {};
     volatile uint32_t reportsSent = 0;
@@ -295,25 +300,31 @@ public:
 
     // Every finger on the guest's touchscreen now: the whole set, at pixels of the guest's mode. A
     // finger that was down and is gone lifts at its last place; the rest go down where they are.
+    // The host's finger ids are its own (Windows' pass 30), so each is given a small contact
+    // identifier, the same from its touch to its lift and no other's.
     void postTouch(const int32_t *xs, const int32_t *ys, const uint32_t *ids, uint32_t count,
                    uint32_t width, uint32_t height) {
         if (kind != kKindTouch || width == 0 || height == 0) return;
         if (count > kTouchFingers) count = kTouchFingers;
         uint8_t report[1 + kTouchFingers * 6 + 1] = {3};
         uint32_t slot = 0;
-        int32_t nowIds[kTouchFingers];
+        int32_t nowRaw[kTouchFingers];
+        uint8_t nowCid[kTouchFingers];
         uint16_t nowX[kTouchFingers];
         uint16_t nowY[kTouchFingers];
         uint32_t down = 0;
+        bool cidUsed[kTouchContactMax] = {};
+        for (uint32_t j = 0; j < kTouchFingers; ++j)
+            if (touchPrevRaw[j] >= 0) cidUsed[touchPrevCid[j]] = true;
         for (uint32_t j = 0; j < kTouchFingers; ++j) {
-            const int32_t id = touchPrevIds[j];
+            const int32_t id = touchPrevRaw[j];
             if (id < 0) continue;
             bool kept = false;
             for (uint32_t i = 0; i < count && !kept; ++i) kept = static_cast<int32_t>(ids[i]) == id;
             if (kept || slot >= kTouchFingers) continue;
             uint8_t *f = report + 1 + slot * 6;
             f[0] = 2;  // tip up, valid
-            f[1] = static_cast<uint8_t>(id & 0xff);
+            f[1] = touchPrevCid[j];
             f[2] = static_cast<uint8_t>(touchPrevX[j] & 0xff);
             f[3] = static_cast<uint8_t>(touchPrevX[j] >> 8);
             f[4] = static_cast<uint8_t>(touchPrevY[j] & 0xff);
@@ -335,17 +346,32 @@ public:
                                                                    (height - 1))
                                            : 0;
             bool duplicate = false;
-            for (uint32_t k = 0; k < down && !duplicate; ++k) duplicate = nowIds[k] == id;
+            for (uint32_t k = 0; k < down && !duplicate; ++k) duplicate = nowRaw[k] == id;
             if (duplicate || slot >= kTouchFingers) continue;
+            uint8_t cid = 0xff;
+            for (uint32_t j = 0; j < kTouchFingers; ++j)
+                if (touchPrevRaw[j] == id) {
+                    cid = touchPrevCid[j];
+                    break;
+                }
+            if (cid == 0xff)
+                for (uint32_t c = 0; c < kTouchContactMax; ++c)
+                    if (!cidUsed[c]) {
+                        cid = static_cast<uint8_t>(c);
+                        cidUsed[c] = true;
+                        break;
+                    }
+            if (cid == 0xff) continue;
             uint8_t *f = report + 1 + slot * 6;
             f[0] = 3;  // tip down, valid
-            f[1] = static_cast<uint8_t>(id & 0xff);
+            f[1] = cid;
             f[2] = static_cast<uint8_t>(nx & 0xff);
             f[3] = static_cast<uint8_t>(nx >> 8);
             f[4] = static_cast<uint8_t>(ny & 0xff);
             f[5] = static_cast<uint8_t>(ny >> 8);
             ++slot;
-            nowIds[down] = id;
+            nowRaw[down] = id;
+            nowCid[down] = cid;
             nowX[down] = nx;
             nowY[down] = ny;
             ++down;
@@ -353,8 +379,9 @@ public:
         if (slot == 0) return;
         report[1 + kTouchFingers * 6] = static_cast<uint8_t>(slot);
         for (uint32_t j = 0; j < kTouchFingers; ++j) {
-            touchPrevIds[j] = j < down ? nowIds[j] : -1;
+            touchPrevRaw[j] = j < down ? nowRaw[j] : -1;
             if (j < down) {
+                touchPrevCid[j] = nowCid[j];
                 touchPrevX[j] = nowX[j];
                 touchPrevY[j] = nowY[j];
             }
