@@ -1047,10 +1047,11 @@ if (CAM / 'include/QcomCamPipeline.h').exists() and (CAM / 'kernel/QcomCameraDar
     else:
         print('Camera: SM8550 Titan 780 CAMSS dual-camera driver (gated by cam=1)')
 print(f'USB: {len(usb_bindings)} original bindings, {usb_vt} and {xhci_vt} match the original diversities')
-# macOS: the board's Ethernet controller en0 (ShengEthernet.cpp), an IOEthernetController of the original IONetworkingFamily compiled with
-# the macOS SDK's public family headers (after the kernel's own, so only IOKit/network comes from there). Its vtable must be the
-# collection's slot for slot (net-ether-<build>.json): every entry signed with the original diversity, every inherited entry bound to
-# the original target, every family import bound to the collection's symbol.
+# macOS: the board's Ethernet controllers, IOEthernetController subclasses of the original IONetworkingFamily compiled with
+# the macOS SDK's public family headers (after the kernel's own, so only IOKit/network comes from there): ShengEthernet.cpp
+# (the WiFi module's en0) and OpenVmmNet.cpp (OpenVMM virtio-net on virtio-mmio, the host's user-mode network). Their vtables
+# must be the collection's slot for slot (net-ether-<build>.json): every entry signed with the original diversity, every
+# inherited entry bound to the original target, every family import bound to the collection's symbol.
 if MACOS:
     ETH_OUT = board_dir / 'ethernet'
     ETH_OUT.mkdir(parents=True, exist_ok=True)
@@ -1068,24 +1069,19 @@ if MACOS:
     ionet_include.mkdir(parents=True, exist_ok=True)
     if not (ionet_include / 'network').exists():
         (ionet_include / 'network').symlink_to(ionet)
-    # The family's instance sizes as the collection has them: the source asserts the SDK headers give the same.
-    compile_cpp(KITS / 'ShengEthernet.cpp', ETH_OUT / 'ShengEthernet.o',
-                ('-I', str(ETH_OUT / 'include'), '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Headers',
-                 f'-DSHENG_ETHERNET_CONTROLLER_SIZE={eth_abi["instance_size"]}',
-                 f'-DSHENG_ETHERNET_INTERFACE_SIZE={eth_abi["interface_instance_size"]}'))
-    eth_raw = (ETH_OUT / 'ShengEthernet.o').read_bytes()
-    eth_found = object_symbols(eth_raw)
+    # The family's instance sizes as the collection has them: the sources assert the SDK headers give the same.
     eth_pure = int(eth_abi['pure_target'], 16)
     eth_bindings = {n: int(v, 16) + slide for n, v in eth_abi['bindings'].items()}
     family = tuple(f'{len(c)}{c}' for c in ('IONetworkController', 'IOEthernetController', 'IONetworkMedium', 'IONetworkInterface',
                                            'IOEthernetInterface', 'IOOutputQueue'))
-    eth_used = {n for n, _, k in eth_found if k == 1 and any(c in n for c in family)}
+    eth_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['slots']]
+    interface_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['interface_slots']]
 
-    def family_vtable(cls, base, slots):
+    def family_vtable(raw, found, used, cls, base, slots):
         """Check the vtable of cls, a subclass of the family's class base, against base's slots in the collection; the slots cls overrides."""
         vt = f'__ZTV{len(cls)}{cls}'
         own = (f'__ZN{len(cls)}{cls}', f'__ZNK{len(cls)}{cls}')
-        entries = object_vtable(eth_raw, eth_found, vt, len(slots) + 1)
+        entries = object_vtable(raw, found, vt, len(slots) + 1)
         require(all(entries[:len(slots)]) and not entries[len(slots)], f'{vt}: exactly the {len(slots)} {base} entries')
         override_slot = {}
         for i, (name, word) in enumerate(entries[:len(slots)]):
@@ -1100,21 +1096,35 @@ if MACOS:
             else:
                 # The kernel's own classes (OSObject, IOService): the kernel defines these, the link resolves them.
                 require(i < BASE, f'{vt} slot {i} ({name}) is a kernel method within the IOService slots')
-        for name in sorted(eth_used - set(eth_bindings)):
+        for name in sorted(used - set(eth_bindings)):
             # A qualified call of a base method the family class does not override itself (IOEthernetController::start is
             # IONetworkController's): the original entry of the slot this class overrides with the same method.
             tail = next((name[len(q):] for q in (f'__ZN{len(base)}{base}', f'__ZNK{len(base)}{base}') if name.startswith(q)), None)
             if tail in override_slot:
                 eth_bindings[name] = slots[override_slot[tail]][0] + slide
-        eth_used.update(e[0] for e in entries[:len(slots)] if not e[0].startswith(own) and any(c in e[0] for c in family))
+        used.update(e[0] for e in entries[:len(slots)] if not e[0].startswith(own) and any(c in e[0] for c in family))
         return vt
 
-    eth_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['slots']]
-    interface_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['interface_slots']]
-    eth_vt = family_vtable('ShengEthernet', 'IOEthernetController', eth_slots)
-    interface_vt = family_vtable('ShengWifiInterface', 'IOEthernetInterface', interface_slots)
-    for name in sorted(eth_used - set(eth_bindings)):
-        require(False, f'{name}: bound to the collection')
+    eth_flags = ('-I', str(ETH_OUT / 'include'), '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Headers',
+                 f'-DSHENG_ETHERNET_CONTROLLER_SIZE={eth_abi["instance_size"]}',
+                 f'-DSHENG_ETHERNET_INTERFACE_SIZE={eth_abi["interface_instance_size"]}')
+    eth_used, eth_objects, eth_vts = set(), [], []
+    # (source, [(class, base, slots)]): the vtables each translation unit's classes must reproduce.
+    for source, classes in (('ShengEthernet.cpp', (('ShengEthernet', 'IOEthernetController', eth_slots),
+                                                    ('ShengWifiInterface', 'IOEthernetInterface', interface_slots))),
+                            ('OpenVmmNet.cpp', (('OpenVmmNet', 'IOEthernetController', eth_slots),
+                                                ('OpenVmmNetInterface', 'IOEthernetInterface', interface_slots)))):
+        stem = source[:-4]
+        compile_cpp(KITS / source, ETH_OUT / (stem + '.o'), eth_flags)
+        raw = (ETH_OUT / (stem + '.o')).read_bytes()
+        found = object_symbols(raw)
+        used = {n for n, _, k in found if k == 1 and any(c in n for c in family)}
+        for cls, base, slots in classes:
+            eth_vts.append((cls, family_vtable(raw, found, used, cls, base, slots)))
+        for name in sorted(used - set(eth_bindings)):
+            require(False, f'{source}: {name}: bound to the collection')
+        eth_used |= used
+        eth_objects.append(stem)
     eth_text, eth_addresses = '.text\n.p2align 2\n', ''
     for name in sorted(eth_used):
         va = eth_bindings[name]
@@ -1127,12 +1137,13 @@ if MACOS:
     (ETH_OUT / 'eth-addresses.S').write_text(eth_addresses)
     for stem in ('eth-bindings', 'eth-addresses'):
         run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', ETH_OUT / (stem + '.S'), '-o', ETH_OUT / (stem + '.o')])
-    eth_late = ETH_OUT / 'ShengEthernet.late.o'
-    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengEthernet.cpp',
-         ETH_OUT / 'ShengEthernet.o', eth_late])
-    input_objects += [eth_late, ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o']
-    print(f'Ethernet: {len(eth_used)} original bindings, {eth_vt} matches the original {len(eth_slots)} diversities, '
-          f'{interface_vt} the {len(interface_slots)} of IOEthernetInterface')
+    for stem in eth_objects:
+        late = ETH_OUT / (stem + '.late.o')
+        run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol=__GLOBAL__sub_I_{stem}.cpp',
+             ETH_OUT / (stem + '.o'), late])
+        input_objects += [late]
+    input_objects += [ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o']
+    print(f'Ethernet: {len(eth_used)} original bindings; vtables matching the collection: ' + ', '.join(f'{vt} ({cls})' for cls, vt in eth_vts))
 # macOS: the software AES-CBC provider (UniXNU drivers/SoftwareAES, NativeAES.cpp), an IOAESAccelerator of the original
 # IOCryptoAcceleratorFamily. AppleImage4's start waits for an IOAESAccelerator service without a limit (kmod_expert_finalize), holding its
 # expert lock; this board has no AES engine. Its vtable must be the collection's slot for slot (software-aes-<build>.json), as Ethernet's.
