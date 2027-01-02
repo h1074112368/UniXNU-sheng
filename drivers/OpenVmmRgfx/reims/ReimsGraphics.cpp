@@ -842,7 +842,9 @@ IOReturn ReimsGraphics::setupScanout()
 	// COMPLETE answers match; the header fields here are placeholders.
 	scanoutStatus = 0xffffffff;
 	vblankStatus = 0xffffffff;
-	RgfxSetVblank vblank = {{RGFX_CMD_SET_VBLANK, sizeof(vblank), 0}, displayId, 1};
+	// No VBLANK events: nothing in this driver consumes them (compositor pacing is the vsync=60 timer), and the host
+	// would otherwise wake and interrupt the guest at every refresh. The command is still posted for its COMPLETE.
+	RgfxSetVblank vblank = {{RGFX_CMD_SET_VBLANK, sizeof(vblank), 0}, displayId, 0};
 	if (post(RGFX_CMD_SET_VBLANK, &vblank, sizeof(vblank), &vblankSeqno) != kIOReturnSuccess)
 		vblankSeqno = 0;
 	RgfxSetScanout scanout = {{RGFX_CMD_SET_SCANOUT, sizeof(scanout), 0}, displayId,
