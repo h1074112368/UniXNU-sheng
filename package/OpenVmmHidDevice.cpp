@@ -7,6 +7,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <string.h>
 
@@ -102,10 +103,18 @@ public:
 
     IOWorkLoop *getWorkLoop() const override { return inputLoop; }
     OSString *newTransportString() const override { return OSString::withCString("Virtual"); }
+    // An Apple identity: macOS's Keyboard Setup Assistant treats any keyboard that does not carry
+    // an Apple vendor ID as an unknown device and asks the person to identify its layout. Apple's
+    // vendor ID with an Apple keyboard's product ID is a keyboard the system already knows.
+    OSString *newManufacturerString() const override { return OSString::withCString("Apple Inc."); }
     OSString *newProductString() const override {
-        return OSString::withCString(kind == kKindTablet ? "OpenVMM Virtual Tablet"
-                                                         : "OpenVMM Virtual Keyboard");
+        return OSString::withCString(kind == kKindTablet ? "Apple Mouse" : "Apple Keyboard");
     }
+    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(0x05acU, 32); }
+    OSNumber *newProductIDNumber() const override {
+        return OSNumber::withNumber(kind == kKindTablet ? 0x0301U : 0x0250U, 32);
+    }
+    OSNumber *newVersionNumber() const override { return OSNumber::withNumber(0x0100U, 32); }
 
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if (!out) return kIOReturnBadArgument;
