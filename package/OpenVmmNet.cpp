@@ -516,12 +516,15 @@ IOReturn OpenVmmNet::getHardwareAddress(IOEthernetAddress *out)
     return kIOReturnSuccess;
 }
 
-IOReturn OpenVmmNet::enable(IONetworkInterface *)
+IOReturn OpenVmmNet::enable(IONetworkInterface *iface)
 {
     enabled = true;
     linkUp = gDevice.ready;
     if (linkUp) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, kLinkSpeed);
     else setLinkStatus(kIONetworkLinkValid, nullptr);
+    // apsd refuses an interface without a LinkQuality state ("LQM off and unusable") and akd then times out;
+    // a wired link is always good (IFNET_LQM_THRESH_GOOD).
+    if (linkUp && iface && iface->getIfnet()) ifnet_set_link_quality(iface->getIfnet(), 100);
     return kIOReturnSuccess;
 }
 
@@ -574,6 +577,10 @@ bool OpenVmmNet::start(IOService *provider)
     if (!ok || !medium || !setSelectedMedium(medium)) return false;
     setProperty("IOBuiltin", true);
     if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&interface), false)) return false;
+    // As the primary built-in interface (en0 when ShengEthernet is off): Apple's network identity and
+    // account daemons select en0 by these properties.
+    interface->setProperty("IOBuiltin", true);
+    interface->setProperty("IOPrimaryInterface", true);
     interface->registerService();
     thread_t thread = nullptr;
     if (kernel_thread_start(netPoll, nullptr, &thread) != KERN_SUCCESS) return false;
