@@ -872,13 +872,15 @@ IOReturn NativeOpenVmmBlock::rawReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
       const uint32_t chunk = static_cast<uint32_t> (length - done > kDataMax ? kDataMax : length - done);
       const uint64_t lba = (offset + done) / 4096;
       if (write) {
-        result = buffer->readBytes (done, bounce, chunk);
-        if (result == kIOReturnSuccess) result = raw->write4k (lba, chunk / 4096, bounce);
+        // IOMemoryDescriptor::readBytes/writeBytes return the byte count moved, not an IOReturn.
+        if (buffer->readBytes (done, bounce, chunk) != chunk) { result = kIOReturnError; break; }
+        result = raw->write4k (lba, chunk / 4096, bounce);
+        if (result != kIOReturnSuccess) break;
       } else {
         result = raw->read4k (lba, chunk / 4096, bounce);
-        if (result == kIOReturnSuccess) result = buffer->writeBytes (done, bounce, chunk);
+        if (result != kIOReturnSuccess) break;
+        if (buffer->writeBytes (done, bounce, chunk) != chunk) { result = kIOReturnError; break; }
       }
-      if (result != kIOReturnSuccess) break;
       done += chunk;
     }
   } else {
@@ -891,12 +893,12 @@ IOReturn NativeOpenVmmBlock::rawReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
       result = raw->read4k (page / 4096, 1, bounce);
       if (result != kIOReturnSuccess) break;
       if (write) {
-        result = buffer->readBytes (done, bounce + inPage, slice);
-        if (result == kIOReturnSuccess) result = raw->write4k (page / 4096, 1, bounce);
+        if (buffer->readBytes (done, bounce + inPage, slice) != slice) { result = kIOReturnError; break; }
+        result = raw->write4k (page / 4096, 1, bounce);
+        if (result != kIOReturnSuccess) break;
       } else {
-        result = buffer->writeBytes (done, bounce + inPage, slice);
+        if (buffer->writeBytes (done, bounce + inPage, slice) != slice) { result = kIOReturnError; break; }
       }
-      if (result != kIOReturnSuccess) break;
       done += slice;
     }
   }
